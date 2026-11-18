@@ -8,6 +8,7 @@ installed before the first page is created and aborts every non-local host.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -824,6 +825,309 @@ def test_functional_navigation_and_chart_rendering(
     assert page.locator("#settings-modal").is_visible()
     page.get_by_role("button", name="Close settings", exact=True).click()
     _assert_no_uncaught_errors(browser_session)
+
+
+def test_shell_appearance_and_mobile_navigation_are_accessible(
+    browser_session: BrowserSession, browser_account: BrowserCredentials
+) -> None:
+    _sign_in(browser_session, browser_account)
+    page = browser_session.page
+
+    assert page.locator("html").get_attribute("data-theme") == "dark"
+    assert page.locator('[data-view="today"]').count() == 0
+
+    appearance = page.get_by_role("button", name="Switch to light appearance", exact=True)
+    assert appearance.count() == 1
+    appearance.click()
+    assert page.locator("html").get_attribute("data-theme") == "light"
+    assert page.evaluate("localStorage.getItem('aura_appearance')") == "light"
+    assert page.get_by_role("button", name="Switch to dark appearance", exact=True).get_attribute(
+        "aria-pressed"
+    ) == "true"
+
+    page.reload()
+    assert page.locator("html").get_attribute("data-theme") == "light"
+
+    page.get_by_role("button", name="Settings", exact=True).click()
+    page.get_by_role("tab", name="General", exact=True).click()
+    assert page.locator("#setting-theme").input_value() == "light"
+    page.locator("#setting-theme").select_option("dark")
+    assert page.locator("html").get_attribute("data-theme") == "dark"
+    assert page.evaluate("localStorage.getItem('aura_appearance')") == "dark"
+    page.get_by_role("tab", name="Models", exact=True).click()
+    assert page.locator("#local-only-toggle").is_checked()
+    page.on("dialog", lambda dialog: dialog.accept())
+    page.locator("#local-only-toggle").uncheck()
+    page.wait_for_function("() => document.querySelector('#local-only-state').textContent.includes('Off')")
+    assert "Remote providers allowed" in page.locator("#shell-status").inner_text()
+    page.locator("#local-only-toggle").check()
+    page.wait_for_function("() => document.querySelector('#local-only-state').textContent.includes('On')")
+    assert "Local only on" in page.locator("#shell-status").inner_text()
+    page.get_by_role("button", name="Close settings", exact=True).click()
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.reload()
+    menu = page.locator(".mobile-menu-btn")
+    sidebar = page.locator("#sidebar")
+    assert menu.is_visible()
+    assert menu.get_attribute("aria-expanded") == "false"
+    assert sidebar.get_attribute("aria-hidden") == "true"
+    assert sidebar.evaluate("element => element.inert") is True
+    assert sidebar.evaluate(
+        "element => { element.querySelector('[data-view=chat]').focus(); "
+        "return element.contains(document.activeElement); }"
+    ) is False
+
+    menu.click()
+    assert menu.get_attribute("aria-expanded") == "true"
+    assert sidebar.get_attribute("aria-hidden") == "false"
+    assert sidebar.evaluate("element => element.inert") is False
+    playwright_sync_api = pytest.importorskip("playwright.sync_api")
+    playwright_sync_api.expect(sidebar.locator(".nav-item").first).to_be_focused(timeout=1000)
+    assert sidebar.evaluate("element => element.contains(document.activeElement)") is True
+    page.keyboard.press("Shift+Tab")
+    assert sidebar.evaluate("element => element.contains(document.activeElement)") is True
+    page.keyboard.press("Escape")
+    assert menu.get_attribute("aria-expanded") == "false"
+    assert sidebar.get_attribute("aria-hidden") == "true"
+    assert sidebar.evaluate("element => element.inert") is True
+    assert menu.evaluate("element => document.activeElement === element") is True
+
+    menu.click()
+    page.get_by_role("button", name="Tasks", exact=True).click()
+    _assert_active_view(page, "tasks")
+    assert menu.get_attribute("aria-expanded") == "false"
+    assert sidebar.evaluate("element => element.inert") is True
+    assert menu.evaluate("element => document.activeElement === element") is True
+    assert not browser_session.external_attempts
+    _assert_no_uncaught_errors(browser_session)
+
+
+def test_a2_shell_production_visual_evidence(
+    browser_session: BrowserSession, browser_account: BrowserCredentials
+) -> None:
+    """Capture the real shell with synthetic account and provider data only."""
+    _sign_in(browser_session, browser_account)
+    page = browser_session.page
+    evidence_dir = os.getenv("AURA_BROWSER_EVIDENCE_DIR")
+    screenshot_dir = Path(evidence_dir) / "a2-0b-screenshots" if evidence_dir else None
+    if screenshot_dir:
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+    measurements: list[dict[str, object]] = []
+
+    def capture(name: str, surface: str) -> None:
+        page.wait_for_function(
+            "() => { const main = document.querySelector('.main-content'); "
+            "const left = main.getBoundingClientRect().left; "
+            "return matchMedia('(max-width: 768px)').matches ? left <= 1 : left >= 200; }"
+        )
+        viewport = page.evaluate(
+            "() => ({width: innerWidth, height: innerHeight, scroll_width: document.documentElement.scrollWidth, "
+            "theme: document.documentElement.dataset.theme, active_view: "
+            "document.querySelector('.view.active')?.id || null})"
+        )
+        layout = page.evaluate(
+            """() => Object.fromEntries([
+                '.main-content', '.app-header', '.page-heading', '.shell-header-actions',
+                '.chat-container', '.input-area', '.input-container', '#chat-input'
+            ].map(selector => {
+                const element = document.querySelector(selector);
+                if (!element) return [selector, null];
+                const rect = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+                return [selector, {x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                    marginLeft: style.marginLeft, visibility: style.visibility}];
+            }))"""
+        )
+        assert viewport["scroll_width"] <= viewport["width"] + 1, (
+            f"Horizontal overflow on {surface} at {viewport['width']}px: {viewport}"
+        )
+        if viewport["width"] <= 768:
+            assert layout[".main-content"]["x"] <= 1, (
+                f"Mobile content retained a desktop offset on {surface}: {layout}"
+            )
+            if viewport["active_view"] == "view-chat":
+                assert layout["#chat-input"]["width"] >= 100, (
+                    f"Mobile Chat composer was obscured on {surface}: {layout}"
+                )
+                composer = layout[".input-area"]
+                assert composer["x"] >= 0 and composer["x"] + composer["width"] <= viewport["width"]
+                assert composer["y"] + composer["height"] <= viewport["height"]
+        measurements.append(
+            {
+                "file": name,
+                "surface": surface,
+                "viewport": viewport,
+                "layout": layout,
+                "external_request_count": len(browser_session.external_attempts),
+                "console_error_count": len(browser_session.console_errors),
+                "uncaught_error_count": len(browser_session.page_errors),
+            }
+        )
+        if screenshot_dir:
+            page.screenshot(path=str(screenshot_dir / name), full_page=False)
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.locator("#chat-input").fill("A synthetic no-model visual check.")
+    _clear_test_rate_limit_state()
+    page.get_by_role("button", name="Send message", exact=True).click()
+    page.get_by_text(NO_MODEL_CHAT_RESPONSE, exact=True).wait_for(state="visible")
+    capture("a2-0b-chat-desktop-dark-1440x900.png", "Chat desktop dark")
+    capture("a2-0b-no-model-state-1440x900.png", "Chat no-model fallback")
+
+    page.get_by_role("button", name="Switch to light appearance", exact=True).click()
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
+    capture("a2-0b-chat-desktop-light-1440x900.png", "Chat desktop light")
+    page.get_by_role("button", name="Switch to dark appearance", exact=True).click()
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("() => matchMedia('(max-width: 768px)').matches")
+    capture("a2-0b-chat-mobile-dark-390x844.png", "Chat mobile dark")
+    page.set_viewport_size({"width": 320, "height": 844})
+    capture("a2-0b-chat-narrow-dark-320x844.png", "Chat narrow mobile dark")
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("() => innerWidth === 390")
+    page.reload(wait_until="domcontentloaded")
+    page.locator("#aura-auth-panel").wait_for(state="hidden")
+    page.locator(".app-container").wait_for(state="visible")
+
+    menu = page.locator(".mobile-menu-btn")
+    menu.click()
+    assert menu.get_attribute("aria-expanded") == "true"
+    page.wait_for_function("() => document.querySelector('#sidebar').classList.contains('open')")
+    capture("a2-0b-mobile-drawer-open-390x844.png", "Mobile navigation drawer open")
+    page.keyboard.press("Escape")
+    assert menu.get_attribute("aria-expanded") == "false"
+    assert menu.evaluate("element => document.activeElement === element")
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.wait_for_function("() => !matchMedia('(max-width: 768px)').matches")
+    page.get_by_role("button", name="Tasks", exact=True).click()
+    _assert_active_view(page, "tasks")
+    page.locator("#add-task-btn").click()
+    task_title = f"A2 shell visual task {uuid.uuid4().hex[:6]}"
+    page.locator("#task-title").fill(task_title)
+    page.get_by_role("button", name="Save Task", exact=True).click()
+    page.locator("#todo-list .task-title").filter(has_text=task_title).wait_for(state="visible")
+    page.wait_for_function("() => ![...document.body.children].some(element => element.style.zIndex === '1000')")
+    capture("a2-0b-tasks-desktop-1440x900.png", "Tasks desktop")
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("() => matchMedia('(max-width: 768px)').matches")
+    capture("a2-0b-tasks-mobile-390x844.png", "Tasks mobile")
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.get_by_role("button", name="Calendar", exact=True).click()
+    _assert_active_view(page, "calendar")
+    page.wait_for_function("() => document.querySelector('#calendar-date-header')?.textContent.trim() !== 'Loading...'")
+    capture("a2-0b-calendar-desktop-1440x900.png", "Calendar desktop")
+
+    _open_models(page)
+    page.locator(".connections-empty").wait_for(state="visible")
+    assert page.locator("#local-only-toggle").is_checked()
+    connection = _add_connection(
+        page,
+        "A2 Shell Synthetic Ollama",
+        "ollama",
+        "http://127.0.0.1:11434",
+    )
+    connection_id = connection.get_attribute("data-connection-id")
+    assert connection_id
+    connection.get_by_role("button", name="Test", exact=True).click()
+    connection.locator(".connection-state").filter(has_text="Connected").wait_for(state="visible")
+    connection.get_by_role("button", name="Discover models", exact=True).click()
+    page.locator("#role-model option[value='qwen2.5:latest']").wait_for(state="attached")
+    _set_model_role(page, "chat", connection_id, "qwen2.5:latest", discovered=True)
+    page.wait_for_function("() => ![...document.body.children].some(element => element.style.zIndex === '1000')")
+    page.locator(".models-modal-content").evaluate("element => { element.scrollTop = 0; }")
+    capture("a2-0b-models-desktop-dark-1440x900.png", "Models Settings desktop dark")
+
+    page.get_by_role("tab", name="General", exact=True).click()
+    page.locator("#setting-theme").select_option("light")
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'light'")
+    page.get_by_role("tab", name="Models", exact=True).click()
+    page.locator(".models-modal-content").evaluate("element => { element.scrollTop = 0; }")
+    capture("a2-0b-models-desktop-light-1440x900.png", "Models Settings desktop light")
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_function("() => matchMedia('(max-width: 768px)').matches")
+    page.locator("#role-form").scroll_into_view_if_needed()
+    page.wait_for_function(
+        "() => { const form = document.querySelector('#role-form'); "
+        "const modal = document.querySelector('.models-modal-content').getBoundingClientRect(); "
+        "const role = form.getBoundingClientRect(); return role.top >= modal.top && role.bottom <= modal.bottom; }"
+    )
+    capture("a2-0b-models-mobile-390x844.png", "Models Settings mobile")
+    page.get_by_role("button", name="Close settings", exact=True).click()
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.wait_for_function("() => !matchMedia('(max-width: 768px)').matches")
+    page.get_by_role("button", name="Switch to dark appearance", exact=True).click()
+    page.wait_for_function("() => document.documentElement.dataset.theme === 'dark'")
+    page.get_by_role("button", name="Chat", exact=True).click()
+    _assert_active_view(page, "chat")
+    transport = browser_session.application.provider_transport
+    transport.next_stream_behavior = "progressive"
+    page.locator("#chat-input").fill("SYNTHETIC_PROGRESSIVE_STREAM")
+    _clear_test_rate_limit_state()
+    page.get_by_role("button", name="Send message", exact=True).click()
+    stream = page.locator(".streaming-message").last
+    stream.locator(".streamed-content").get_by_text("Synthetic", exact=False).wait_for(state="visible")
+    assert page.get_by_role("button", name="Stop", exact=True).is_visible()
+    capture("a2-0b-chat-synthetic-streaming-1440x900.png", "Chat synthetic streaming")
+    transport.release_slow_stream.set()
+    page.get_by_text("Response complete", exact=True).wait_for(state="visible")
+
+    assert not browser_session.external_attempts
+    _assert_no_uncaught_errors(browser_session)
+    if evidence_dir:
+        result = {
+            "classification": "PASS_SYNTHETIC",
+            "browser": "Chromium via Playwright against the real FastAPI app",
+            "provider": "Existing deterministic synthetic provider transport",
+            "external_requests": browser_session.external_attempts,
+            "console_errors": browser_session.console_errors,
+            "uncaught_javascript_errors": browser_session.page_errors,
+            "screenshots": measurements,
+            "accessibility_observations": {
+                "mobile_drawer_has_explicit_open_and_close_states": True,
+                "mobile_drawer_focus_enters_traps_and_restores": True,
+                "appearance_toggle_exposes_state_and_persists_non_sensitive_preference": True,
+                "no_today_production_destination": True,
+                "horizontal_overflow": False,
+            },
+        }
+        result_path = Path(evidence_dir) / "a2-0b-browser-measurements.json"
+        result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+
+        contact_items = [
+            ("Chat · dark · desktop", "a2-0b-chat-desktop-dark-1440x900.png"),
+            ("Chat · light · desktop", "a2-0b-chat-desktop-light-1440x900.png"),
+            ("Models · dark · desktop", "a2-0b-models-desktop-dark-1440x900.png"),
+            ("Tasks · desktop", "a2-0b-tasks-desktop-1440x900.png"),
+            ("Calendar · desktop", "a2-0b-calendar-desktop-1440x900.png"),
+            ("Chat · dark · mobile", "a2-0b-chat-mobile-dark-390x844.png"),
+        ]
+        cells = []
+        for label, filename in contact_items:
+            image_data = base64.b64encode((screenshot_dir / filename).read_bytes()).decode("ascii")
+            cells.append(
+                f'<figure><figcaption>{label}</figcaption>'
+                f'<img alt="{label}" src="data:image/png;base64,{image_data}"></figure>'
+            )
+        page.set_content(
+            "<!doctype html><html><head><meta charset='utf-8'><style>"
+            "*{box-sizing:border-box}body{margin:0;background:#171918;color:#f2f0e9;"
+            "font:14px Inter,Arial,sans-serif;padding:18px}main{display:grid;"
+            "grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}figure{margin:0;"
+            "padding:10px;background:#252a27;border:1px solid #3a403d}figcaption{"
+            "font-weight:600;margin:0 0 8px}img{display:block;width:100%;height:300px;"
+            "object-fit:contain;background:#1c1f1e}</style></head><body><main>"
+            + "".join(cells)
+            + "</main></body></html>"
+        )
+        page.set_viewport_size({"width": 1440, "height": 770})
+        page.screenshot(path=str(Path(evidence_dir) / "a2-0b-contact-sheet.png"), full_page=True)
 
 
 def test_layout_keyboard_focus_and_touch_sizing_at_required_viewports(

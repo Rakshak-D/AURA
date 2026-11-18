@@ -29,6 +29,10 @@ function refreshLucideIcons() {
 // Global State
 document.addEventListener('DOMContentLoaded', () => {
     refreshLucideIcons();
+    applyAppearance(getStoredAppearance());
+    syncSidebarMode();
+    window.matchMedia('(max-width: 768px)').addEventListener('change', syncSidebarMode);
+    window.addEventListener('resize', syncSidebarMode);
 
     // Default View
     switchView('chat');
@@ -40,6 +44,46 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 const AUTH_TOKEN_KEY = 'aura_access_token';
+const APPEARANCE_KEY = 'aura_appearance';
+
+function getStoredAppearance() {
+    try {
+        const saved = localStorage.getItem(APPEARANCE_KEY);
+        return saved === 'light' || saved === 'dark' ? saved : null;
+    } catch (_error) {
+        return null;
+    }
+}
+
+function applyAppearance(theme, persist = false) {
+    const nextTheme = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = nextTheme;
+    const toggle = document.getElementById('appearance-toggle');
+    if (toggle) {
+        const isLight = nextTheme === 'light';
+        toggle.setAttribute('aria-pressed', String(isLight));
+        toggle.setAttribute('aria-label', `Switch to ${isLight ? 'dark' : 'light'} appearance`);
+        const label = toggle.querySelector('.appearance-label');
+        if (label) label.textContent = isLight ? 'Dark' : 'Light';
+        const icon = document.getElementById('appearance-icon');
+        if (icon) icon.dataset.lucide = isLight ? 'moon' : 'sun';
+        refreshLucideIcons();
+    }
+    const setting = document.getElementById('setting-theme');
+    if (setting) setting.value = nextTheme;
+    if (persist) {
+        try {
+            localStorage.setItem(APPEARANCE_KEY, nextTheme);
+        } catch (_error) {
+            // Theme remains available for this session when browser storage is disabled.
+        }
+    }
+}
+
+function toggleAppearance() {
+    const current = document.documentElement.dataset.theme;
+    applyAppearance(current === 'light' ? 'dark' : 'light', true);
+}
 
 function getAuthToken() {
     return sessionStorage.getItem(AUTH_TOKEN_KEY);
@@ -179,6 +223,9 @@ function switchView(viewId) {
     // Show selected view
     const target = document.getElementById(`view-${viewId}`);
     if (target) target.classList.add('active');
+    const pageTitle = document.getElementById('shell-page-title');
+    const activeViewButton = document.querySelector(`button[data-view="${CSS.escape(viewId)}"]`);
+    if (pageTitle && activeViewButton) pageTitle.textContent = activeViewButton.querySelector('.nav-text')?.textContent.trim() || 'AURA';
 
     // Update Sidebar Active State
     document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
@@ -186,11 +233,7 @@ function switchView(viewId) {
     const btn = document.querySelector(`button[data-view="${CSS.escape(viewId)}"]`);
     if (btn) btn.classList.add('active');
 
-    // Close sidebar on mobile after selection
-    if (window.innerWidth <= 768) {
-        document.getElementById('sidebar').classList.remove('open');
-        document.querySelector('.mobile-menu-btn')?.setAttribute('aria-expanded', 'false');
-    }
+    if (window.matchMedia('(max-width: 768px)').matches) closeSidebar(true);
 
     // Trigger view-specific initialization
     if (viewId === 'insights' && typeof loadAnalytics === 'function') {
@@ -214,9 +257,11 @@ document.addEventListener('click', (event) => {
     }
 
     const actions = {
-        'open-settings': openSettings,
+        'open-settings': openSettingsFromNavigation,
         'close-settings': closeSettings,
         'toggle-sidebar': toggleSidebar,
+        'close-sidebar': () => closeSidebar(true),
+        'toggle-theme': toggleAppearance,
         'send-message': sendMessage,
         'stop-generation': stopGeneration,
         'toggle-voice': toggleVoice,
@@ -238,16 +283,121 @@ document.addEventListener('click', (event) => {
 
 document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
+        if (isMobileSidebarOpen()) {
+            event.preventDefault();
+            closeSidebar(true);
+            return;
+        }
         closeSettings();
         closeTaskModal();
     }
+    if (event.key === 'Tab' && isMobileSidebarOpen()) trapSidebarFocus(event);
 });
 
-// Sidebar Toggle (Mobile)
+function isMobileSidebarOpen() {
+    return window.matchMedia('(max-width: 768px)').matches
+        && document.getElementById('sidebar')?.classList.contains('open');
+}
+
+function syncSidebarMode() {
+    const sidebar = document.getElementById('sidebar');
+    const main = document.querySelector('.main-content');
+    const backdrop = document.querySelector('.sidebar-backdrop');
+    const trigger = document.querySelector('.mobile-menu-btn');
+    if (!sidebar || !main || !backdrop) return;
+    const mobile = window.matchMedia('(max-width: 768px)').matches;
+    if (!mobile) {
+        sidebar.classList.remove('open');
+        sidebar.setAttribute('aria-hidden', 'false');
+        sidebar.inert = false;
+        main.inert = false;
+        backdrop.hidden = true;
+        trigger?.setAttribute('aria-expanded', 'false');
+        return;
+    }
+    if (!sidebar.classList.contains('open')) {
+        sidebar.setAttribute('aria-hidden', 'true');
+        sidebar.inert = true;
+        main.inert = false;
+        backdrop.hidden = true;
+        trigger?.setAttribute('aria-expanded', 'false');
+    }
+}
+
+function closeSidebar(restoreFocus = false) {
+    const sidebar = document.getElementById('sidebar');
+    const main = document.querySelector('.main-content');
+    const backdrop = document.querySelector('.sidebar-backdrop');
+    const trigger = document.querySelector('.mobile-menu-btn');
+    if (!sidebar || !main || !backdrop) return;
+    sidebar.classList.remove('open');
+    sidebar.setAttribute('aria-hidden', 'true');
+    sidebar.inert = true;
+    main.inert = false;
+    backdrop.hidden = true;
+    trigger?.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && window.matchMedia('(max-width: 768px)').matches) trigger?.focus();
+}
+
+function openSettingsFromNavigation() {
+    if (isMobileSidebarOpen()) {
+        closeSidebar(false);
+        document.querySelector('.mobile-menu-btn')?.focus();
+    }
+    openSettings();
+}
+
+function trapSidebarFocus(event) {
+    const sidebar = document.getElementById('sidebar');
+    const controls = [...sidebar.querySelectorAll('button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+        .filter((element) => !element.hidden && element.getClientRects().length > 0);
+    if (!controls.length) return;
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+    }
+}
+
+// Labeled, keyboard-operable mobile navigation drawer.
 function toggleSidebar() {
     const sidebar = document.getElementById('sidebar');
-    const isOpen = sidebar.classList.toggle('open');
-    document.querySelector('.mobile-menu-btn')?.setAttribute('aria-expanded', String(isOpen));
+    const main = document.querySelector('.main-content');
+    const backdrop = document.querySelector('.sidebar-backdrop');
+    const trigger = document.querySelector('.mobile-menu-btn');
+    if (!sidebar || !main || !backdrop || !window.matchMedia('(max-width: 768px)').matches) return;
+    if (sidebar.classList.contains('open')) {
+        closeSidebar(true);
+        return;
+    }
+    sidebar.classList.add('open');
+    sidebar.setAttribute('aria-hidden', 'false');
+    sidebar.inert = false;
+    backdrop.hidden = false;
+    trigger?.setAttribute('aria-expanded', 'true');
+    window.setTimeout(() => {
+        if (!sidebar.classList.contains('open')) return;
+        sidebar.querySelector('.nav-item:not([disabled])')?.focus();
+        main.inert = true;
+    });
+}
+
+function updateShellStatus() {
+    const status = document.getElementById('shell-status');
+    if (!status || typeof modelSettingsSnapshot === 'undefined' || !modelSettingsSnapshot) return;
+    const localOnly = modelSettingsSnapshot.local_only ? 'Local only on' : 'Remote providers allowed';
+    const selected = modelSettingsSnapshot.resolved_roles?.chat;
+    const modelState = !selected
+        ? 'No Chat model selected'
+        : selected.available
+            ? `${selected.connection_name} · ${selected.model_id}`
+            : `Chat model unavailable · ${selected.connection_name} · ${selected.model_id}`;
+    status.textContent = `${localOnly} · ${modelState}`;
+    status.hidden = false;
 }
 
 // Toast Notifications

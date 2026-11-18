@@ -5,17 +5,30 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AURA</title>
-    <link rel="stylesheet" href="/static/css/styles.css?v=4">
+    <script>
+        (() => {
+            try {
+                const saved = localStorage.getItem('aura_appearance');
+                document.documentElement.dataset.theme = saved === 'light' ? 'light' : 'dark';
+            } catch (_error) {
+                document.documentElement.dataset.theme = 'dark';
+            }
+        })();
+    </script>
+    <link rel="stylesheet" href="/static/css/styles.css?v=6">
 </head>
 
 <body>
     <div class="app-container">
 
         <!-- Sidebar -->
-        <aside class="sidebar" id="sidebar">
+        <aside class="sidebar" id="sidebar" aria-label="Main navigation" aria-hidden="false">
             <div class="brand">
                 <div class="logo-icon"></div>
                 <span class="brand-text">AURA</span>
+                <button class="icon-btn drawer-close" data-action="close-sidebar" type="button" aria-label="Close navigation">
+                    <i data-lucide="x"></i>
+                </button>
             </div>
 
             <nav class="nav-menu">
@@ -49,14 +62,28 @@
             </div>
         </aside>
 
+        <button class="sidebar-backdrop" data-action="close-sidebar" type="button" aria-label="Close navigation" hidden></button>
+
         <!-- Main Content -->
         <main class="main-content">
-
-            <!-- Mobile Menu Button -->
-            <button class="icon-btn mobile-menu-btn" aria-label="Toggle navigation menu" aria-expanded="false"
-                data-action="toggle-sidebar" type="button">
-                <i data-lucide="menu"></i>
-            </button>
+            <header class="app-header">
+                <button class="icon-btn mobile-menu-btn" aria-label="Open navigation" aria-expanded="false"
+                    aria-controls="sidebar" data-action="toggle-sidebar" type="button">
+                    <i data-lucide="menu"></i>
+                </button>
+                <div class="page-heading">
+                    <p class="page-kicker">AURA WORKSPACE</p>
+                    <h1 id="shell-page-title">Chat</h1>
+                </div>
+                <div class="shell-header-actions">
+                    <p id="shell-status" class="shell-status" aria-live="polite" hidden></p>
+                    <button id="appearance-toggle" class="icon-btn appearance-toggle" type="button"
+                        data-action="toggle-theme" aria-label="Switch to light appearance" aria-pressed="false">
+                        <i id="appearance-icon" data-lucide="sun" aria-hidden="true"></i>
+                        <span class="appearance-label">Light</span>
+                    </button>
+                </div>
+            </header>
 
             <!-- Chat View -->
             <div id="view-chat" class="view active">
@@ -399,11 +426,11 @@
     <script src="/static/js/safe-dom.js?v=1"></script>
     <script src="/static/js/voice.js?v=1"></script>
     <script src="/static/js/notifications.js?v=1"></script>
-    <script src="/static/js/main.js?v=3"></script>
+    <script src="/static/js/main.js?v=8"></script>
     <script src="/static/js/chat.js?v=3"></script>
     <script src="/static/js/tasks.js?v=2"></script>
     <script src="/static/js/calendar.js?v=2"></script>
-    <script src="/static/js/settings.js?v=3"></script>
+    <script src="/static/js/settings.js?v=4"></script>
     <script src="/static/js/upload.js?v=2"></script>
     <script src="/static/js/analytics.js?v=2"></script>
 </body>

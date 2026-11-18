@@ -12,11 +12,6 @@ let modelModels = new Map();
 let modelTestResults = new Map();
 let settingsReturnFocus = null;
 
-// Dark mode is permanent now; keep this for backwards compatibility.
-function applyTheme() {
-    // no-op
-}
-
 async function loadSettings() {
     if (typeof getAuthToken === 'function' && !getAuthToken()) return;
 
@@ -26,7 +21,9 @@ async function loadSettings() {
         const themeInput = document.getElementById('setting-theme');
         const tempInput = document.getElementById('settings-temp');
         if (usernameInput && settings?.username != null) usernameInput.value = settings.username;
-        if (themeInput && settings?.theme != null) themeInput.value = settings.theme;
+        const storedAppearance = getStoredAppearance();
+        const requestedTheme = storedAppearance || (settings?.theme === 'light' ? 'light' : 'dark');
+        applyAppearance(requestedTheme, false);
         if (tempInput && settings?.ai_temperature != null) tempInput.value = settings.ai_temperature;
         await loadModelSettings();
     } catch (error) {
@@ -128,6 +125,7 @@ async function loadModelSettings() {
         renderRoleSummary();
         populateRoleForm();
         updateChatSelectionIndicator();
+        updateShellStatus();
     } catch (_error) {
         const list = document.getElementById('connection-list');
         if (list) {
@@ -313,6 +311,9 @@ function bindModelSettings() {
     document.getElementById('check-capabilities').addEventListener('click', checkModelCapabilities);
     document.getElementById('local-only-toggle').addEventListener('change', changeLocalOnly);
     document.getElementById('connection-provider').addEventListener('change', updateConnectionEditorFields);
+    document.getElementById('setting-theme').addEventListener('change', (event) => {
+        applyAppearance(event.currentTarget.value, true);
+    });
 }
 
 function openConnectionEditor(connectionId = '') {
@@ -531,6 +532,7 @@ async function changeLocalOnly(event) {
         document.getElementById('local-only-state').textContent = enabled
             ? 'On · cloud requests are blocked'
             : 'Off · messages may leave this device';
+        updateShellStatus();
     } catch (error) {
         toggle.checked = !enabled;
         showToast(error.message || 'Privacy setting could not be saved', 'error');
