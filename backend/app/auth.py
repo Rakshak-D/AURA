@@ -1,5 +1,7 @@
 """Authentication primitives and the authenticated-user boundary."""
 
+import hashlib
+import hmac
 import secrets
 import threading
 from datetime import datetime, timedelta, timezone
@@ -68,6 +70,36 @@ def _decode_access_token(token: str) -> int:
     if not isinstance(subject, str) or not subject.isdigit() or int(subject) <= 0:
         raise _auth_error()
     return int(subject)
+
+
+REFRESH_DAYS = 30
+
+
+def _password_mark(user: User) -> str:
+    """Ties a sign-in to the current password, so changing it ends older ones."""
+    return hmac.new(
+        config.auth_secret_key.encode(), f"{user.id}:{user.password_hash}".encode(), hashlib.sha256
+    ).hexdigest()[:24]
+
+
+def create_refresh_token(user: User) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user.id), "iat": now, "exp": now + timedelta(days=REFRESH_DAYS),
+        "type": "refresh", "pwd": _password_mark(user),
+    }
+    return jwt.encode(payload, config.auth_secret_key, algorithm="HS256")
+
+
+def user_for_refresh(db: Session, token: str | None) -> User | None:
+    try:
+        payload = jwt.decode(token or "", config.auth_secret_key, algorithms=["HS256"])
+        user = db.get(User, int(payload["sub"])) if payload.get("type") == "refresh" else None
+    except (jwt.InvalidTokenError, KeyError, TypeError, ValueError):
+        return None
+    if user is None or not user.is_active:
+        return None
+    return user if hmac.compare_digest(str(payload.get("pwd")), _password_mark(user)) else None
 
 
 def get_current_user(

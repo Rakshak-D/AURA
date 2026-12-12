@@ -1,5 +1,4 @@
 import pytest
-from backend.app import main
 from backend.app.config import config
 from backend.app.models.sql_models import Document
 
@@ -9,8 +8,10 @@ def test_security_headers_and_auth_cache_policy(auth_client):
     response = client.get("/health")
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert response.headers["X-Frame-Options"] == "DENY"
-    assert response.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
-    assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+    assert response.headers["Referrer-Policy"] == "same-origin"
+    policy = response.headers["Content-Security-Policy"]
+    assert "frame-ancestors 'none'" in policy
+    assert "script-src 'self';" in policy
 
     auth_response = client.post(
         "/api/auth/login",
@@ -42,8 +43,7 @@ def test_search_response_contract_is_grouped_for_frontend(auth_client):
     response = client.get("/api/search?q=Searchable", headers=headers)
     assert response.status_code == 200
     body = response.json()
-    assert "tasks" in body and "knowledge" in body
-    assert "results" not in body
+    assert set(body) == {"tasks", "events", "documents", "memories", "conversations"}
     assert body["tasks"][0]["title"] == "Searchable contract task"
 
 
@@ -113,14 +113,14 @@ def test_upload_rejects_path_traversal_oversize_and_unsupported_type(auth_client
     headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
 
     traversal = client.post(
-        "/api/upload",
+        "/api/documents",
         headers=headers,
         files={"file": ("../escape.txt", b"safe", "text/plain")},
     )
     assert traversal.status_code == 400
 
     unsupported = client.post(
-        "/api/upload",
+        "/api/documents",
         headers=headers,
         files={"file": ("run.exe", b"MZ", "application/octet-stream")},
     )
@@ -128,22 +128,10 @@ def test_upload_rejects_path_traversal_oversize_and_unsupported_type(auth_client
 
     monkeypatch.setattr(config, "max_upload_size", 3)
     oversized = client.post(
-        "/api/upload",
+        "/api/documents",
         headers=headers,
         files={"file": ("large.txt", b"too large", "text/plain")},
     )
     assert oversized.status_code == 413
     with factory() as db:
         assert db.query(Document).count() == 0
-
-
-def test_frontend_uses_text_only_model_rendering():
-    root = main.config.frontend_dir
-    chat = (root / "js" / "chat.js").read_text(encoding="utf-8")
-    search = (root / "js" / "search.js").read_text(encoding="utf-8")
-    upload = (root / "js" / "upload.js").read_text(encoding="utf-8")
-    assert "marked.parse" not in chat
-    assert "${content}" not in chat
-    assert "${item.title}" not in search
-    assert "${file.filename}" not in upload
-    assert "safe-dom.js" in (root / "index.html").read_text(encoding="utf-8")

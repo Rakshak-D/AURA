@@ -32,19 +32,14 @@ coordination: outbound queues are process-local and are drained/cancelled on
 disconnect or shutdown.
 
 Reminder notifications use a stable `event_id` (`reminder:<id>`) and include
-`reminder_id` and `task_id`. Client deduplication is bounded and delivery is
+`reminder_id`, `task_id` and `due_at`. Client deduplication is bounded and delivery is
 still at-least-once: a process crash after sending but before the database
 records `sent` can produce a duplicate.
 
-## Chat and voice
+## Conversation
 
-The current chat API returns a complete response. The old timer-based fake
-streaming implementation has been removed; AURA does not claim server-side
-chat streaming until a real bounded stream is implemented. Responses remain
-plain text through the safe DOM boundary.
-
-Voice input is browser-provided Web Speech recognition only. It is user
-triggered, uses one recognition instance, and sends only the resulting
-transcript to the existing chat API. Browser/platform support and microphone
-permission are required; AURA does not provide offline or backend voice
-processing.
+Conversation does not use the socket. `POST /api/chat/stream` answers with
+server-sent events: `started`, `state`, `delta`, `retract`, `action`, `notice`,
+`failed` and `done`. Each `state` describes something happening at that moment,
+and drives Aura's signal. Closing the request stops the model; what had arrived
+is kept and marked as stopped.

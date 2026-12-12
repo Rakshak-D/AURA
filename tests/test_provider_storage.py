@@ -201,7 +201,7 @@ def test_v4_migration_preserves_data_and_creates_no_role_assignments(tmp_path):
     _apply_schema_migrations(engine)
 
     with factory() as session:
-        assert session.execute(text("SELECT version FROM schema_version")).scalar() == 6
+        assert session.execute(text("SELECT version FROM schema_version")).scalar() == 7
         assert session.query(User).count() == 2
         assert session.query(Task).filter_by(title="preserved task").count() == 1
         assert session.query(Reminder).count() == 1
@@ -222,7 +222,7 @@ def test_v4_migration_preserves_data_and_creates_no_role_assignments(tmp_path):
             "legacy_model": "gguf/old-model"
         }
 
-    assert schema_status(engine) == {"ready": True, "version": 6, "missing": []}
+    assert schema_status(engine) == {"ready": True, "version": 7, "missing": []}
     _apply_schema_migrations(engine)
     assert schema_status(engine)["ready"] is True
     engine.dispose()
@@ -236,7 +236,7 @@ def test_previous_a1a_v5_migration_preserves_cache_and_assignments(tmp_path):
     _apply_schema_migrations(engine)
 
     with factory() as session:
-        assert session.execute(text("SELECT version FROM schema_version")).scalar() == 6
+        assert session.execute(text("SELECT version FROM schema_version")).scalar() == 7
         cache = ProviderConnection.get_owned(
             session, user_id, "previous-a1a-connection"
         ).current_capability_cache(session, "existing-model")
@@ -268,7 +268,7 @@ def test_previous_a1a_v5_migration_preserves_cache_and_assignments(tmp_path):
             == "unknown"
         )
 
-    assert schema_status(engine) == {"ready": True, "version": 6, "missing": []}
+    assert schema_status(engine) == {"ready": True, "version": 7, "missing": []}
     engine.dispose()
 
 
@@ -292,7 +292,7 @@ def test_fresh_schema_bootstrap_creates_default_preference(tmp_path):
     with factory() as session:
         assert session.get(UserModelPreference, user_id).local_only is True
         assert session.query(ModelRoleSelection).count() == 0
-    assert schema_status(engine) == {"ready": True, "version": 6, "missing": []}
+    assert schema_status(engine) == {"ready": True, "version": 7, "missing": []}
     engine.dispose()
 
 
@@ -642,12 +642,12 @@ def test_local_only_defaults_true_and_no_roles_are_implicitly_selected(provider_
     assert UserModelPreference.get_or_default(session, bob_id).local_only is True
 
 
-def test_schema_v6_requires_provider_tables_composite_ownership_and_embedding_identity(
+def test_schema_requires_provider_tables_composite_ownership_and_embedding_identity(
     provider_db,
 ):
     session, _user_ids = provider_db
     engine = session.get_bind()
-    assert schema_status(engine) == {"ready": True, "version": 6, "missing": []}
+    assert schema_status(engine) == {"ready": True, "version": 7, "missing": []}
     tables = set(inspect(engine).get_table_names())
     assert {
         "provider_connections",
@@ -670,4 +670,4 @@ def test_schema_v6_requires_provider_tables_composite_ownership_and_embedding_id
     assert "embedding_model_id" in {
         column["name"] for column in inspect(engine).get_columns("documents")
     }
-    assert REQUIRED_SCHEMA_VERSION == 6
+    assert REQUIRED_SCHEMA_VERSION == 7

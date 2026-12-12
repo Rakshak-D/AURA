@@ -10,7 +10,6 @@ from backend.app.config import config
 from backend.app.models.pydantic_models import ReminderCreate
 from backend.app.models.sql_models import Base, Reminder, Task, User
 from backend.app.services import reminder_service
-from backend.app.services.ai_actions import ActionRejected, execute_action, parse_action
 from backend.app.websocket_manager import ConnectionManager
 
 
@@ -159,6 +158,7 @@ def test_failed_delivery_is_retryable_and_bounded(reminder_db, monkeypatch):
     factory, reminder_id = reminder_db
     monkeypatch.setattr(config, "reminder_max_attempts", 2)
     monkeypatch.setattr(reminder_service.manager, "broadcast_sync", lambda *_: False)
+    monkeypatch.setattr(reminder_service, "_reachable", lambda _user_id: True)
     assert reminder_service.process_due_reminders(session_factory=factory) == 1
     with factory() as db:
         reminder = db.get(Reminder, reminder_id)
@@ -202,22 +202,31 @@ def test_cancelled_reminder_is_never_claimed(reminder_db):
     assert reminder_service.process_due_reminders(session_factory=factory) == 0
 
 
-def test_llm_cancellation_uses_same_state_rules(reminder_db):
+def test_due_reminder_waits_for_someone_to_hear_it(reminder_db):
+    """With nobody connected it stays pending instead of using up its attempts."""
     factory, reminder_id = reminder_db
+    for _ in range(5):
+        assert reminder_service.process_due_reminders(session_factory=factory) == 0
     with factory() as db:
-        user_id = db.query(User.id).one()[0]
-        action = parse_action({"action": "cancel_reminder", "reminder_id": reminder_id})
-        result = execute_action(action, user_id=user_id, db=db, confirmed=True)
-        db.commit()
-        assert result["reminder_id"] == reminder_id
         reminder = db.get(Reminder, reminder_id)
-        assert reminder.status == "cancelled"
-        assert execute_action(action, user_id=user_id, db=db, confirmed=True)["already_cancelled"]
+        assert (reminder.status, reminder.attempt_count) == ("pending", 0)
 
-        reminder.status = "processing"
+
+def test_repeating_reminder_schedules_the_next_one(reminder_db, monkeypatch):
+    factory, reminder_id = reminder_db
+    monkeypatch.setattr(reminder_service.manager, "broadcast_sync", lambda *_: True)
+    monkeypatch.setattr(reminder_service, "_reachable", lambda _user_id: True)
+    with factory() as db:
+        row = db.get(Reminder, reminder_id)
+        row.task_id, row.message, row.recurrence = None, "Water the plants", "daily"
+        row.reminder_time = datetime.now(timezone.utc) - timedelta(days=3, minutes=1)
+        first = row.reminder_time
         db.commit()
-        with pytest.raises(ActionRejected, match="current state"):
-            execute_action(action, user_id=user_id, db=db, confirmed=True)
+    assert reminder_service.process_due_reminders(session_factory=factory) == 1
+    with factory() as db:
+        following = db.query(Reminder).filter_by(status="pending").one()
+        assert following.message == "Water the plants"
+        assert following.reminder_time == first + timedelta(days=4)
 
 
 @pytest.mark.parametrize(

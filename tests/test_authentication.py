@@ -135,8 +135,10 @@ def test_user_owned_task_isolation(auth_client):
     created = client.post(
         "/api/tasks",
         headers=alice_headers,
-        json={"title": "Alice task", "duration_minutes": 30, "user_id": 2},
+        json={"title": "Alice task", "duration_minutes": 30},
     )
+    # An owner can never be named by the client.
+    assert client.post("/api/tasks", headers=alice_headers, json={"title": "x", "user_id": 2}).status_code == 422
     task_id = created.json()["id"]
     assert client.get(f"/api/tasks/{task_id}", headers=bob_headers).status_code == 404
     assert (
@@ -181,6 +183,40 @@ def test_same_user_reminder_and_cross_user_reminder_are_isolated(auth_client):
     )
 
 
+def test_session_survives_reload_until_logout_or_password_change(auth_client):
+    client, _ = auth_client
+    register(client, "session@example.com")
+    signed_in, headers = login(client, "session@example.com")
+    cookie = signed_in.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=strict" in cookie and "path=/api/auth" in cookie
+    renewed = client.post("/api/auth/refresh")
+    assert renewed.status_code == 200
+    fresh = {"Authorization": f"Bearer {renewed.json()['access_token']}"}
+    assert client.get("/api/auth/me", headers=fresh).status_code == 200
+
+    # A refresh token is not an access token.
+    stolen = client.cookies.get("aura_session")
+    assert client.get("/api/auth/me", headers={"Authorization": f"Bearer {stolen}"}).status_code == 401
+
+    wrong = client.post(
+        "/api/auth/password", headers=headers, json={"current_password": "not it", "new_password": "a new long password"}
+    )
+    assert wrong.status_code == 403
+    changed = client.post(
+        "/api/auth/password", headers=headers, json={"current_password": "correct horse battery", "new_password": "a new long password"}
+    )
+    assert changed.status_code == 200
+    assert client.post("/api/auth/refresh").status_code == 200
+    client.cookies.clear()
+    client.cookies.set("aura_session", stolen, path="/api/auth")
+    assert client.post("/api/auth/refresh").status_code == 401
+
+    client.cookies.clear()
+    client.post("/api/auth/login", json={"identifier": "session@example.com", "password": "a new long password"})
+    assert client.post("/api/auth/logout").status_code == 204
+    assert client.post("/api/auth/refresh").status_code == 401
+
+
 def test_cors_is_explicit_and_unauthenticated_websocket_is_rejected(auth_client):
     client, _ = auth_client
     wildcard_configuration = "allow_origins=" + '["*"]'
@@ -200,7 +236,7 @@ def test_cors_is_explicit_and_unauthenticated_websocket_is_rejected(auth_client)
 def test_reminder_and_document_routes_require_auth(auth_client):
     client, _ = auth_client
     assert client.get("/api/tasks").status_code == 401
-    assert client.get("/api/upload/files").status_code == 401
+    assert client.get("/api/documents").status_code == 401
     assert client.get("/api/export").status_code == 401
 
 

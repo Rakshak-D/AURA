@@ -2,8 +2,8 @@
 
 AURA's default test suite is isolated and CPU-only. It uses temporary SQLite
 databases and temporary runtime directories for every test. It does not use
-`data/aura.db`, the checked-out `models` directory, persistent Chroma data,
-GPU libraries, model downloads, or external AI services.
+`data/aura.db` or any real model: a scripted transport plays Ollama, and tests
+say what the model answers.
 
 Route-focused `TestClient` tests intentionally replace the startup database
 initializer with a no-op after binding all database boundaries to the isolated
@@ -21,23 +21,19 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -m "not browser" --cov=backend.app
 python -m compileall -q backend tests scripts
 python -m ruff check backend tests scripts --select E4,E7,E9,F
-python -m pip check
+node --test tests/frontend_contracts.test.mjs   # Node 22.15 or newer
 ```
-
-Tests are tagged with `unit`, `api`, `integration`, `security`, `websocket`,
-`rag`, `ai`, and `browser`. The default suite excludes browser tests but runs
-the deterministic integration tests. Use `-m "not browser and not
-integration"` when a faster unit/API-only loop is useful.
 
 ## Browser tests
 
-Browser tests use Playwright and a deterministic local HTTP mock; they do not
-need a real model or external network service:
+Browser tests drive the real interface against the real app with a scripted
+model, and fail on any script error or request that leaves this computer:
 
 ```text
 python -m pip install -r requirements-dev.txt -r requirements-browser.txt
 python -m playwright install chromium
 $env:AURA_RUN_BROWSER = "1"  # PowerShell
+$env:AURA_BROWSER_CHANNEL = "msedge"  # optional: use an installed browser
 python -m pytest -m browser -q
 ```
 
@@ -57,12 +53,8 @@ lightweight Python path.
 - Production container build, Compose/TLS validation, persistence restart, and
   backup/restore smoke checks.
 
-No CI job installs `requirements-ai.txt` or `requirements-rag.txt`, and the
-default job has no path that downloads GGUF or embedding models.
+## The prompt
 
-## Troubleshooting
-
-If browser dependencies are unavailable locally, run the default suite and
-use the CI browser job for the maintained Chromium environment. Integration
-tests that require optional local model/RAG packages remain explicitly
-separable and must use deterministic fakes or isolated temporary storage.
+`backend/app/agent/prompt.py` is worded by measurement on small local models.
+Before changing it, try the same requests several times on the model you use:
+wording that reads better to a person often makes a small model stop acting.

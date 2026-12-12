@@ -8,8 +8,12 @@ never returned by API responses or exports.
 bearer token; `GET /api/auth/me` returns the safe profile. Send the token as
 `Authorization: Bearer <token>` to protected APIs. Tokens contain only a user
 subject, issued-at, expiry, and `access` purpose. Each request resolves the
-subject against SQLite, so disabled users are rejected immediately. Tokens are
-stateless with no refresh/revocation store yet; keep their lifetime short.
+subject against SQLite, so disabled users are rejected immediately.
+
+Signing in also sets `aura_session`, an HttpOnly, SameSite=Strict cookie limited
+to `/api/auth`. `POST /api/auth/refresh` exchanges it for a new access token for
+30 days. It is bound to the password: `POST /api/auth/password` signs out every
+other browser. `POST /api/auth/logout` clears it.
 
 Existing pre-authentication development data is preserved. If its user has no login
 identifier, set `AUTH_BOOTSTRAP_TOKEN` out of band and call
@@ -18,14 +22,12 @@ Bootstrap is rejected unless exactly one legacy user remains; no production
 password is hard-coded.
 
 Protected operations derive ownership exclusively from the authenticated user.
-Client `user_id` values are not authority. SQL records and Chroma chunks are
-scoped by that identity. Chroma metadata includes `user_id`, and vector reads
-and deletes include the namespace.
+Client `user_id` values are not authority. Every record, document passage and
+conversation is looked up by that identity.
 
-The browser stores the short-lived token in `sessionStorage`, adds it only in
-the central API layer, clears it on a 401/logout, and provides
-sign-in/register/logout behavior. This limits persistence but does not protect
-against a same-origin XSS compromise; AURA therefore renders API and model
+The browser keeps the access token in memory only (`frontend/js/api.js`) and
+renews it once when it expires. This does not protect against a same-origin XSS
+compromise; AURA therefore renders API and model
 content as text and applies a browser security policy.
 
 Browser WebSockets obtain `POST /api/auth/ws-ticket` with the bearer header.
@@ -36,6 +38,7 @@ temporarily for compatibility and should not be used by browser code because
 URLs can appear in proxy or diagnostic logs.
 
 `AUTH_SECRET_KEY` must be a unique random value of at least 32 characters in
-production. `ALLOWED_ORIGINS` is an explicit comma-separated list; wildcard
+production. In development AURA creates one in `data/signing.key` when none, or a
+published placeholder, is set. `ALLOWED_ORIGINS` is an explicit comma-separated list; wildcard
 origins with credentials are not supported. Login, registration, and ticket
 issuance use the existing SlowAPI limiter.

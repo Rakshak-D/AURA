@@ -9,27 +9,27 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware
 
 from .auth import authenticate_websocket
 from .config import config
 from .database import SessionLocal, init_db
+from .agent.engine import recover_interrupted_runs
 from .routes import (
     auth,
     chat,
-    dashboard,
+    day,
+    documents,
     export,
     health,
-    insights,
+    ledger,
+    memories,
     model_settings,
     reminders,
-    routine,
-    schedule,
     search,
     settings,
     tasks,
-    upload,
 )
 from .runtime_diagnostics import startup_summary
 from .services.reminder_service import (
@@ -55,8 +55,8 @@ def _ws_envelope(message_type: str, data: dict | None = None) -> dict:
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     config.init_dirs()
     config.setup_logging()
-    # Initialize DB
     init_db()
+    recover_interrupted_runs()
     if config.environment != "test" and config.reminder_scheduler_enabled:
         try:
             recover_stale_reminders()
@@ -76,27 +76,48 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await manager.shutdown()
 
 
-app = FastAPI(title="AURA API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="AURA API", version="2.0.0", lifespan=lifespan)
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next):
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault(
-            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
-        )
-        response.headers.setdefault(
-            "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; "
-            "connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
-        )
-        if request.url.path.startswith("/api/auth"):
-            response.headers["Cache-Control"] = "no-store"
-        return response
+_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "same-origin",
+    # Dictation is optional and uses the browser's own recogniser.
+    "Permissions-Policy": "camera=(), microphone=(self), geolocation=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; "
+        "frame-ancestors 'none'; form-action 'self'"
+    ),
+}
+
+
+class SecurityHeadersMiddleware:
+    """Plain ASGI, so a client that disconnects mid-stream is noticed at once."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+
+        async def send_with_headers(message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in _HEADERS.items():
+                    headers.setdefault(name, value)
+                if path.startswith("/api/"):
+                    headers["Cache-Control"] = "no-store"
+                elif path == "/" or path.startswith("/static/"):
+                    # Always revalidate, so an update is never half old and half new.
+                    headers["Cache-Control"] = "no-cache"
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
 
 
 app.add_middleware(SecurityHeadersMiddleware)
@@ -119,27 +140,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Routers
-app.include_router(chat.router, prefix="/api")
-app.include_router(auth.router, prefix="/api")
-app.include_router(tasks.router, prefix="/api")
-app.include_router(upload.router, prefix="/api")
-app.include_router(dashboard.router, prefix="/api")
-app.include_router(reminders.router, prefix="/api")
-app.include_router(search.router, prefix="/api")
-app.include_router(export.router, prefix="/api")
-app.include_router(schedule.router, prefix="/api")
-app.include_router(insights.router, prefix="/api/insights")
-app.include_router(settings.router, prefix="/api")
-app.include_router(model_settings.router, prefix="/api")
-app.include_router(routine.router, prefix="/api")
+for module in (
+    auth, chat, tasks, day, reminders, documents, memories, ledger, search, export, settings, model_settings
+):
+    app.include_router(module.router, prefix="/api")
 app.include_router(health.router)
 
 # Static Files
 # Compress browser assets only; API and streamed responses keep their existing semantics.
 app.mount(
     "/static",
-    GZipMiddleware(StaticFiles(directory=str(config.FRONTEND_DIR)), minimum_size=500),
+    GZipMiddleware(StaticFiles(directory=str(config.frontend_dir)), minimum_size=500),
     name="static",
 )
 
@@ -194,4 +205,4 @@ async def websocket_endpoint(websocket: WebSocket):
 
 @app.get("/")
 async def root():
-    return FileResponse(str(config.FRONTEND_DIR / "index.html"))
+    return FileResponse(str(config.frontend_dir / "index.html"))

@@ -1,6 +1,6 @@
 """Create or restore a portable AURA data backup.
 
-Secrets and model files are intentionally excluded. SQLite is copied through
+Secrets are intentionally excluded. SQLite is copied through
 the SQLite backup API so an online backup is transactionally consistent.
 """
 
@@ -40,9 +40,8 @@ def create_backup(settings: Settings, archive: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="aura-backup-") as temporary:
         root = Path(temporary)
         _sqlite_backup(settings.db_path, root / "aura.db")
-        for name, path in (("uploads", settings.uploads_dir), ("chroma_db", settings.chroma_path)):
-            if path.exists():
-                shutil.copytree(path, root / name)
+        if settings.uploads_dir.exists():
+            shutil.copytree(settings.uploads_dir, root / "uploads")
         with tarfile.open(archive, "w:gz") as output:
             for item in root.iterdir():
                 output.add(item, arcname=item.name)
@@ -68,12 +67,13 @@ def restore_backup(settings: Settings, archive: Path) -> None:
         # database opened in read-only mode. Operators should still stop AURA
         # before a production restore.
         _sqlite_backup(restored_db, settings.db_path)
-        for name, destination in (("uploads", settings.uploads_dir), ("chroma_db", settings.chroma_path)):
-            source_dir = root / name
-            if source_dir.exists():
-                if destination.exists():
-                    shutil.rmtree(destination)
-                shutil.copytree(source_dir, destination)
+        # Archives from before version 2 may also hold "chroma_db". It is derived
+        # data that AURA now rebuilds from the documents, so it is not restored.
+        source_dir, destination = root / "uploads", settings.uploads_dir
+        if source_dir.exists():
+            if destination.exists():
+                shutil.rmtree(destination)
+            shutil.copytree(source_dir, destination)
 
 
 def main() -> int:

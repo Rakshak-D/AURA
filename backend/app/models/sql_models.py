@@ -42,6 +42,11 @@ class Task(Base):
     title = Column(String(200), nullable=False)
     description = Column(Text, nullable=True)
     due_date = Column(UTCDateTime, nullable=True)
+    # A deadline given as a day ("by Friday") is stored as the end of that local
+    # day and flagged, so it is never presented as an invented clock time.
+    due_all_day = Column(Boolean, nullable=False, default=False, server_default="0")
+    # When the user intends to work on it. Independent of the deadline.
+    planned_start = Column(UTCDateTime, nullable=True)
     completed = Column(Boolean, nullable=False, default=False)
     priority = Column(String(20), nullable=False, default='medium')
     category = Column(String(50), nullable=False, default='Personal')
@@ -85,7 +90,12 @@ class Reminder(Base):
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
     task_id = Column(Integer, nullable=True, index=True)
+    # Standalone reminders carry their own text; task reminders may omit it.
+    message = Column(String(300), nullable=True)
+    recurrence = Column(String(20), nullable=True)
     reminder_time = Column(UTCDateTime, nullable=False, index=True)
+    # Set when the person has seen and dismissed a delivered reminder.
+    acknowledged_at = Column(UTCDateTime, nullable=True)
     status = Column(String(20), nullable=False, default='pending')
     timezone = Column(String(64), nullable=False, default='UTC')
     attempt_count = Column(Integer, nullable=False, default=0, server_default="0")
@@ -117,6 +127,7 @@ class ChatHistory(Base):
     content = Column(Text, nullable=False)
     intent = Column(String(50), nullable=True)
     meta_data = Column(JSON, nullable=False, default=dict)
+    conversation_id = Column(Integer, nullable=True, index=True)
     timestamp = Column(UTCDateTime, nullable=False, default=utc_now, index=True)
 
     user = relationship("User", back_populates="chat_history")
@@ -142,6 +153,120 @@ class Document(Base):
         CheckConstraint("indexing_state IN ('pending', 'indexed', 'failed')", name="ck_documents_indexing_state"),
         Index("ix_documents_user", "user_id"),
     )
+
+
+class DocumentChunk(Base):
+    """A passage of a document. Text search always works; vectors are optional."""
+
+    __tablename__ = "document_chunks"
+    id = Column(Integer, primary_key=True)
+    document_id = Column(Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    position = Column(Integer, nullable=False)
+    locator = Column(String(120), nullable=True)
+    text = Column(Text, nullable=False)
+    embedding = Column(LargeBinary, nullable=True)
+    embedding_model_id = Column(String(255), nullable=True)
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(120), nullable=False, default="New conversation")
+    created_at = Column(UTCDateTime, nullable=False, default=utc_now)
+    updated_at = Column(UTCDateTime, nullable=False, default=utc_now, index=True)
+
+
+class AgentRun(Base):
+    """One request to the assistant, from message to final answer.
+
+    ``transcript`` holds the provider-neutral messages so a run paused for
+    approval can be resumed after a reload or restart.
+    """
+
+    __tablename__ = "agent_runs"
+    id = Column(String(32), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    conversation_id = Column(Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    status = Column(String(20), nullable=False, default="running")
+    model_id = Column(String(512), nullable=True)
+    locality = Column(String(16), nullable=True)
+    transcript = Column(JSON, nullable=False, default=dict)
+    steps = Column(Integer, nullable=False, default=0)
+    # True once untrusted document text entered the run; later writes then need approval.
+    read_untrusted = Column(Boolean, nullable=False, default=False)
+    error_code = Column(String(40), nullable=True)
+    created_at = Column(UTCDateTime, nullable=False, default=utc_now)
+    finished_at = Column(UTCDateTime, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running','waiting','done','stopped','failed')", name="ck_agent_runs_status"
+        ),
+    )
+
+
+class AgentAction(Base):
+    """The ledger: every change proposed or made by the assistant, and its outcome."""
+
+    __tablename__ = "agent_actions"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    run_id = Column(String(32), ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=True, index=True)
+    call_id = Column(String(128), nullable=True)
+    tool = Column(String(64), nullable=False)
+    kind = Column(String(12), nullable=False)
+    arguments = Column(JSON, nullable=False, default=dict)
+    summary = Column(String(400), nullable=False)
+    reason = Column(String(200), nullable=True)
+    status = Column(String(12), nullable=False)
+    result = Column(JSON, nullable=False, default=dict)
+    # Inverse operation recorded at execution time; null when it cannot be undone.
+    undo = Column(JSON, nullable=True)
+    created_at = Column(UTCDateTime, nullable=False, default=utc_now, index=True)
+    decided_at = Column(UTCDateTime, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('read','write','confirm')", name="ck_agent_actions_kind"),
+        CheckConstraint(
+            "status IN ('proposed','done','failed','declined','undone')", name="ck_agent_actions_status"
+        ),
+    )
+
+
+class Memory(Base):
+    """Something the person asked AURA to keep. Always visible and editable."""
+
+    __tablename__ = "memories"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    content = Column(String(500), nullable=False)
+    source = Column(String(16), nullable=False, default="you")
+    conversation_id = Column(Integer, nullable=True)
+    created_at = Column(UTCDateTime, nullable=False, default=utc_now)
+    updated_at = Column(UTCDateTime, nullable=False, default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        CheckConstraint("source IN ('you','assistant')", name="ck_memories_source"),
+        CheckConstraint("length(trim(content)) > 0", name="ck_memories_content"),
+    )
+
+
+class Event(Base):
+    """A one-off commitment at a fixed time. Weekly commitments are RoutineEvents."""
+
+    __tablename__ = "events"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(200), nullable=False)
+    start_at = Column(UTCDateTime, nullable=False, index=True)
+    end_at = Column(UTCDateTime, nullable=False)
+    location = Column(String(200), nullable=True)
+    notes = Column(Text, nullable=True)
+    created_at = Column(UTCDateTime, nullable=False, default=utc_now)
+
+    __table_args__ = (CheckConstraint("end_at > start_at", name="ck_events_interval"),)
 
 
 class ProviderConnection(Base):

@@ -1,4 +1,3 @@
-import importlib
 import os
 import subprocess
 import sys
@@ -7,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.app.config import PROJECT_DIR, Settings
+from backend.app.config import PLACEHOLDER_SECRETS, PROJECT_DIR, Settings
 
 
 def test_configuration_defaults_are_deterministic(monkeypatch):
@@ -18,26 +17,22 @@ def test_configuration_defaults_are_deterministic(monkeypatch):
     assert settings.environment == "development"
     assert settings.host == "127.0.0.1"
     assert settings.port == 8000
-    assert settings.use_gpu is False
-    assert settings.model_path == settings.models_dir / settings.model_filename
-    assert settings.embedding_model_path == settings.models_dir / "embeddings" / "sentence-transformers--all-MiniLM-L6-v2"
+    assert settings.agent_context_window == 8192
     assert settings.resolved_database_url.startswith("sqlite:///")
 
 
 def test_configuration_environment_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("ENVIRONMENT", "test")
     monkeypatch.setenv("PORT", "8123")
-    monkeypatch.setenv("USE_GPU", "true")
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("MODEL_FILENAME", "test-model.gguf")
+    monkeypatch.setenv("AURA_CONTEXT_WINDOW", "16384")
 
     settings = Settings(_env_file=None)
 
     assert settings.environment == "test"
     assert settings.port == 8123
-    assert settings.use_gpu is True
     assert settings.data_dir == (tmp_path / "data").resolve()
-    assert settings.model_path.name == "test-model.gguf"
+    assert settings.agent_context_window == 16384
 
 
 def test_aura_environment_alias_is_supported(monkeypatch):
@@ -45,7 +40,7 @@ def test_aura_environment_alias_is_supported(monkeypatch):
     assert Settings(_env_file=None).environment == "test"
 
 
-@pytest.mark.parametrize("secret", [None, "short", "dev-only-change-me"])
+@pytest.mark.parametrize("secret", [None, "short", "dev-only-change-me", "replace-this-local-development-secret-at-least-32-characters"])
 def test_production_rejects_missing_or_insecure_auth_secret(monkeypatch, secret):
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv("ALLOWED_ORIGINS", "https://aura.example.test")
@@ -82,11 +77,9 @@ def test_production_can_read_auth_secret_from_file(monkeypatch, tmp_path):
     [
         ("ENVIRONMENT", "staging"),
         ("PORT", "0"),
-        ("CONTEXT_WINDOW", "0"),
-        ("LLM_TEMPERATURE", "3"),
-        ("N_GPU_LAYERS", "-1"),
-        ("LLM_MAX_TOKENS", "3000"),
-        ("RAG_CHUNK_OVERLAP", "500"),
+        ("AURA_CONTEXT_WINDOW", "0"),
+        ("AURA_MAX_OUTPUT_TOKENS", "9000"),
+        ("AURA_MAX_STEPS", "0"),
         ("REMINDER_DELIVERY_TIMEOUT_SECONDS", "0"),
         ("WEBSOCKET_MAX_MESSAGE_BYTES", "0"),
         ("WEBSOCKET_HEARTBEAT_INTERVAL_SECONDS", "0"),
@@ -100,30 +93,28 @@ def test_invalid_configuration_is_rejected(monkeypatch, name, value):
         Settings(_env_file=None)
 
 
-def test_app_import_does_not_load_optional_runtimes():
-    module = importlib.import_module("backend.app.main")
-    llm_module = importlib.import_module("backend.app.models.llm_models")
-    database_module = importlib.import_module("backend.app.database")
+def test_development_replaces_the_published_signing_key(monkeypatch, tmp_path):
+    for name in ("AUTH_SECRET_KEY", "AUTH_SECRET_KEY_FILE", "ENVIRONMENT", "AURA_ENVIRONMENT"):
+        monkeypatch.delenv(name, raising=False)
+    first = Settings(_env_file=None, DATA_DIR=tmp_path)
+    first.init_dirs()
+    again = Settings(_env_file=None, DATA_DIR=tmp_path)
+    again.init_dirs()
+    assert len(first.auth_secret_key) >= 32
+    assert first.auth_secret_key not in PLACEHOLDER_SECRETS
+    assert again.auth_secret_key == first.auth_secret_key
 
-    assert module.app.title == "AURA API"
-    assert llm_module.llm.llm is None
-    assert llm_module.llm.embedding_model is None
-    assert database_module._collection is None
 
-
-def test_startup_does_not_initialize_model_or_chroma():
+def test_startup_creates_a_complete_database_and_stops_cleanly():
     script = (
         "import asyncio\n"
         "from backend.app import main, database\n"
-        "from backend.app.models.llm_models import llm\n"
         "async def verify_lifespan():\n"
         "    async with main.lifespan(main.app):\n"
-        "        assert llm.llm is None\n"
-        "        assert llm.embedding_model is None\n"
-        "        assert database._collection is None\n"
+        "        assert database.schema_status()['ready']\n"
         "asyncio.run(verify_lifespan())\n"
     )
-    with tempfile.TemporaryDirectory() as data_dir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as data_dir:
         environment = os.environ.copy()
         environment.update({"ENVIRONMENT": "test", "DATA_DIR": data_dir, "LOGS_DIR": data_dir})
         result = subprocess.run(
@@ -143,7 +134,7 @@ def test_fastapi_application_is_constructed():
     paths = set(app.openapi()["paths"])
     assert "/" in paths
     assert "/api/tasks" in paths
-    assert "/api/chat" in paths
+    assert "/api/chat/stream" in paths
 
 
 def test_environment_files_are_not_tracked():

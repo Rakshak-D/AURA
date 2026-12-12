@@ -8,18 +8,29 @@ from pathlib import Path
 import pytest
 import asyncio
 import json
+import re
 import threading
+import zlib
 from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.testclient import TestClient
 
-from backend.app import database, main, runtime_diagnostics
+from backend.app import database, main
 from backend.app.auth import hash_password
 from backend.app.config import config
-from backend.app.models.llm_models import llm
+from backend.app.providers.secret_store import MasterKeyMaterial, SecretStore
+from backend.app.providers.service import ProviderService, get_provider_service
 from backend.app.models.sql_models import Base, User
-from backend.app.services import rag_service, reminder_service
+from backend.app.services import desktop, reminder_service
 from backend.app.websocket_manager import manager
+
+
+@event.listens_for(Engine, "connect")
+def _skip_fsync(dbapi_connection, _record):
+    """Throwaway databases need no crash safety, and waiting on the disk dominates the suite."""
+    if type(dbapi_connection).__module__.startswith("sqlite3"):
+        dbapi_connection.execute("PRAGMA synchronous=OFF")
 
 
 class SyntheticProviderTransport:
@@ -33,6 +44,9 @@ class SyntheticProviderTransport:
         self.streams_closed = 0
         self.slow_stream_started = False
         self.next_stream_behavior: str | None = None
+        # Queued assistant turns: text, or a list of (tool name, arguments).
+        self.script: list[object] = []
+        self.loaded_models = ["qwen2.5:latest"]
         self.streams_closed_event = threading.Event()
         self.release_slow_stream = threading.Event()
         self.limits = SimpleNamespace(
@@ -91,6 +105,15 @@ class SyntheticProviderTransport:
             value = {"models": [{"name": "qwen2.5:latest", "model": "qwen2.5:latest"}]}
         elif path.endswith("/api/show"):
             value = {"capabilities": ["tools", "embedding"], "model_info": {"x.context_length": 8192}}
+        elif path.endswith("/api/ps"):
+            value = {"models": [{"name": name, "model": name} for name in self.loaded_models]}
+        elif path.endswith("/api/embed"):
+            # Deterministic bag-of-words vectors: shared words mean similar vectors.
+            text = str(json.loads(body)["input"]).lower()
+            vector = [0.001] * 64
+            for word in re.findall(r"[a-z]{3,}", text):
+                vector[zlib.crc32(word.encode()) % 64] += 1.0
+            value = {"model": model_id, "embeddings": [vector]}
         elif path.endswith("/v1/models"):
             value = {"data": [{"id": "gpt-test"}, {"id": "gpt-test-2"}]}
         elif path.endswith("/api/chat"):
@@ -162,7 +185,16 @@ class SyntheticProviderStream:
         self.transport.streams_closed_event.clear()
         self.transport.release_slow_stream.clear()
         if self.url.split("?", 1)[0].endswith("/api/chat"):
-            if self.behavior == "interrupted":
+            if self.transport.script and self.behavior is None:
+                turn = self.transport.script.pop(0)
+                said = {"role": "assistant", "content": turn if isinstance(turn, str) else ""}
+                if not isinstance(turn, str):
+                    said["tool_calls"] = [{"function": {"name": name, "arguments": args}} for name, args in turn]
+                self.frames = [
+                    json.dumps({"model": model_id, "message": said, "done": False}).encode() + b"\n",
+                    json.dumps({"model": model_id, "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop"}).encode() + b"\n",
+                ]
+            elif self.behavior == "interrupted":
                 self.frames = [json.dumps({"model": model_id, "message": {"role": "assistant", "content": "partial"}, "done": False}).encode() + b"\n"]
             elif self.behavior == "progressive":
                 self.frames = [json.dumps({"model": model_id, "message": {"role": "assistant", "content": "Synthetic "}, "done": False}).encode() + b"\n"]
@@ -247,10 +279,9 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         "test_authentication.py": ("api", "security"),
         "test_web_security.py": ("api", "security", "websocket"),
         "test_reminder_reliability.py": ("integration", "websocket"),
-        "test_ai_security.py": ("ai", "security"),
+        "test_agent.py": ("ai", "security"),
         "test_database_integrity.py": ("integration",),
         "test_frontend_contracts.py": ("unit", "security"),
-        "test_provisioning.py": ("unit",),
         "test_foundation.py": ("unit",),
     }
     for item in items:
@@ -263,11 +294,9 @@ def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
     """Install a fresh database and non-production runtime for every test."""
     runtime = tmp_path / "runtime"
     data_dir = runtime / "data"
-    models_dir = runtime / "models"
     uploads_dir = data_dir / "uploads"
     logs_dir = data_dir / "logs"
-    chroma_dir = data_dir / "chroma"
-    for directory in (data_dir, models_dir, uploads_dir, logs_dir, chroma_dir):
+    for directory in (data_dir, uploads_dir, logs_dir):
         directory.mkdir(parents=True, exist_ok=True)
     engine = create_engine(
         f"sqlite:///{(data_dir / 'test.db').as_posix()}",
@@ -289,29 +318,21 @@ def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
     monkeypatch.setattr(database, "engine", engine)
     monkeypatch.setattr(database, "SessionLocal", factory)
     monkeypatch.setattr(main, "SessionLocal", factory)
-    monkeypatch.setattr(runtime_diagnostics, "SessionLocal", factory)
-    monkeypatch.setattr(rag_service, "SessionLocal", factory)
     monkeypatch.setattr(
         reminder_service,
         "session_scope",
         lambda session_factory=None: database.session_scope(session_factory or factory),
     )
     monkeypatch.setattr(main, "init_db", lambda: None)
-    monkeypatch.setattr("backend.app.routes.reminders.schedule_reminder", lambda *args: None)
+    # Tests never raise real notifications on the developer's desktop.
+    monkeypatch.setattr(desktop, "available", lambda: False)
     monkeypatch.setattr(config, "environment", "test")
     monkeypatch.setattr(config, "data_dir", data_dir)
-    monkeypatch.setattr(config, "models_dir", models_dir)
     monkeypatch.setattr(config, "db_path", data_dir / "test.db")
-    monkeypatch.setattr(config, "chroma_path", chroma_dir)
     monkeypatch.setattr(config, "uploads_dir", uploads_dir)
     monkeypatch.setattr(config, "logs_dir", logs_dir)
     monkeypatch.setattr(config, "reminder_scheduler_enabled", False)
     monkeypatch.setattr(config, "auth_secret_key", "test-secret-key-with-at-least-32-bytes")
-    database.reset_chroma_for_tests()
-    llm.llm = None
-    llm.embedding_model = None
-    llm._llm_attempted = False
-    llm._embedding_attempted = False
     from backend.app.utils.security import limiter
 
     if hasattr(limiter, "_storage"):
@@ -325,11 +346,6 @@ def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
     manager.connection_users.clear()
     manager._states.clear()
     manager.loop = None
-    database.reset_chroma_for_tests()
-    llm.llm = None
-    llm.embedding_model = None
-    llm._llm_attempted = False
-    llm._embedding_attempted = False
     if reminder_service.scheduler is not None:
         reminder_service.stop_scheduler()
     reminder_service.scheduler = None
@@ -368,3 +384,38 @@ def user_factory() -> Callable[[Session, str], User]:
         return user
 
     return _create
+
+
+class MemoryProtector:
+    key = b"K" * 32
+
+    def active_key(self):
+        return MasterKeyMaterial("chat-test-key", self.key)
+
+    def load_key(self, key_id):
+        return self.key if key_id == "chat-test-key" else None
+
+    def create_key(self):
+        return MasterKeyMaterial("chat-test-key", self.key)
+
+
+@pytest.fixture
+def chat_api(auth_client, synthetic_provider_transport):
+    client, factory = auth_client
+    identifier = "streaming-chat@example.test"
+    assert client.post(
+        "/api/auth/register",
+        json={"identifier": identifier, "password": "synthetic-password-123"},
+    ).status_code == 201
+    login = client.post(
+        "/api/auth/login",
+        json={"identifier": identifier, "password": "synthetic-password-123"},
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    service = ProviderService(
+        transport=synthetic_provider_transport,
+        secret_store=SecretStore(MemoryProtector()),
+    )
+    main.app.dependency_overrides[get_provider_service] = lambda: service
+    yield client, headers, factory, service
+    main.app.dependency_overrides.pop(get_provider_service, None)

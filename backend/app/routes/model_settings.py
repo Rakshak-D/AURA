@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool, StrictStr
 from sqlalchemy.orm import Session
 
 from ..auth import get_current_user
 from ..database import get_db
+from ..models.pydantic_models import UseLocalBody
 from ..models.sql_models import User
 from ..providers.errors import ProviderError, ProviderErrorCode
 from ..providers.service import FUNCTIONAL_PROVIDER_TYPES, ProviderService, get_provider_service
+from ..services import library
 
 router = APIRouter(prefix="/settings/models", tags=["model settings"])
 
@@ -82,6 +84,53 @@ def get_model_settings(
     service: ProviderService = Depends(get_provider_service),
 ):
     return service.snapshot(db, user.id)
+
+
+@router.get("/status")
+async def model_status(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    service: ProviderService = Depends(get_provider_service),
+):
+    """Whether the chosen chat model can answer right now, checked rather than assumed."""
+    try:
+        resolved = service.resolve_chat(db, user.id)
+    except (ProviderError, LookupError) as error:
+        blocked = getattr(error, "code", None) is ProviderErrorCode.LOCAL_ONLY_BLOCKED
+        return {"state": "blocked" if blocked else "unavailable", "model_id": None, "locality": None}
+    if resolved is None:
+        return {"state": "none", "model_id": None, "locality": None}
+    state = "ready"
+    if resolved["provider_type"] == "ollama":
+        try:
+            loaded = await resolved["adapter"].is_loaded(resolved["context"], resolved["model_id"])
+            state = "ready" if loaded else "asleep"
+        except ProviderError:
+            state = "unavailable"
+    return {"state": state, "model_id": resolved["model_id"], "locality": resolved["locality"]}
+
+
+@router.get("/detect")
+async def detect_local(
+    user: User = Depends(get_current_user), service: ProviderService = Depends(get_provider_service)
+):
+    """Look for Ollama on this computer. Nothing is saved."""
+    return await service.detect_local(user.id)
+
+
+@router.post("/use-local")
+def use_local(
+    body: UseLocalBody,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    service: ProviderService = Depends(get_provider_service),
+):
+    """Connect the local Ollama and choose its models in one step."""
+    value = _translate_call(service.use_local, db, user.id, body.chat_model, body.embedding_model)
+    if body.embedding_model:
+        background.add_task(library.embed_missing, user.id, service)
+    return value
 
 
 @router.get("/provider-types")
@@ -221,11 +270,12 @@ async def get_model_capabilities(
 def put_role_selection(
     role: str,
     payload: RoleInput,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
     service: ProviderService = Depends(get_provider_service),
 ):
-    return _translate_call(
+    value = _translate_call(
         service.save_role,
         db,
         user.id,
@@ -233,6 +283,10 @@ def put_role_selection(
         payload.connection_id,
         payload.model_id,
     )
+    if role == "embedding":
+        # Documents added earlier become searchable by meaning too.
+        background.add_task(library.embed_missing, user.id, service)
+    return value
 
 
 @router.delete("/roles/{role}")

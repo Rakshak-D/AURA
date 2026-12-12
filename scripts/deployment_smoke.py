@@ -33,7 +33,7 @@ def upload_text(base_url: str, token: str) -> dict:
         "Content-Type: text/plain\r\n\r\n"
     ).encode() + content + f"\r\n--{boundary}--\r\n".encode()
     request_object = urllib.request.Request(
-        f"{base_url.rstrip('/')}/api/upload",
+        f"{base_url.rstrip('/')}/api/documents",
         data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": f"Bearer {token}"},
         method="POST",
@@ -42,7 +42,7 @@ def upload_text(base_url: str, token: str) -> dict:
         with urllib.request.urlopen(request_object, timeout=10) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"POST /api/upload returned HTTP {exc.code}") from exc
+        raise RuntimeError(f"POST /api/documents returned HTTP {exc.code}") from exc
 
 
 def main() -> int:
@@ -72,9 +72,8 @@ def main() -> int:
     tasks = request(args.base_url, "/api/tasks", token=token)
     if not any(task.get("title") == "deployment smoke task" for task in tasks):
         raise RuntimeError("persistent smoke task was not returned")
-    documents = request(args.base_url, "/api/upload/files", token=token)
-    files = documents.get("data", {}).get("files", [])
-    if not any(document.get("filename") == "deployment-backup.txt" for document in files):
+    documents = request(args.base_url, "/api/documents", token=token)
+    if not any(document.get("filename") == "deployment-backup.txt" for document in documents):
         raise RuntimeError("persistent smoke document was not returned")
     print("deployment smoke passed")
     return 0
