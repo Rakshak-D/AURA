@@ -9,6 +9,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.types import DateTime, TypeDecorator
 
 from .config import config
+from .upgrade import upgrade_file
 
 Base = declarative_base()
 logger = logging.getLogger(__name__)
@@ -81,65 +82,26 @@ def session_scope(session_factory=SessionLocal) -> Iterator:
         db.close()
 
 
-def init_db():
-    """Initialize database with tables and default data"""
-    # Import models here to ensure they are registered with Base.metadata
-    from .models import sql_models as _sql_models
-    User = _sql_models.User
-    
-    _backup_before_upgrade()
-    Base.metadata.create_all(engine)
-    
-    # Create default user if not exists
-    db = SessionLocal()
-    try:
-        if not db.query(User).first():
-            user = User(
-                name="User", 
-                preferences='{}',
-                settings={
-                    'theme': 'light',
-                    'notifications_enabled': True,
-                    'default_reminder_time': '09:00'
-                }
-            )
-            db.add(user)
-            db.commit()
-            logger.info("Default user created")
-    except Exception:
-        logger.exception("Error creating default user")
-        db.rollback()
-    finally:
-        db.close()
-    _apply_schema_migrations()
+def init_db() -> None:
+    """Create a new database, or bring an existing one up to date."""
+    # Imported here to ensure the models are registered with Base.metadata.
+    from .models import sql_models as _sql_models  # noqa: F401
 
-def _backup_before_upgrade() -> None:
-    """Keep a copy of an older database beside the live one before migrating it."""
-    import sqlite3
+    if not config.database_url:
+        upgrade_file(config.db_path, REQUIRED_SCHEMA_VERSION, _build_schema)
+    _build_schema(engine)
 
-    path = config.db_path
-    if config.database_url or not path.is_file():
-        return
-    source = sqlite3.connect(path)
-    try:
-        try:
-            row = source.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
-        except sqlite3.OperationalError:
-            row = (0,)
-        version = row[0] if row else 0
-        if version >= REQUIRED_SCHEMA_VERSION:
-            return
-        target_path = path.with_name(f"{path.stem}.before-v{REQUIRED_SCHEMA_VERSION}{path.suffix}")
-        if target_path.exists():
-            return
-        target = sqlite3.connect(target_path)
-        try:
-            source.backup(target)
-        finally:
-            target.close()
-        logger.info("Database copied to %s before upgrading its schema", target_path)
-    finally:
-        source.close()
+
+def _build_schema(target_engine) -> None:
+    """Everything the current version expects, on a new database or an older one."""
+    from .models.sql_models import User
+
+    Base.metadata.create_all(target_engine)
+    with session_scope(sessionmaker(bind=target_engine, autoflush=False)) as db:
+        if db.query(User.id).first() is None:
+            # Holds data from versions without accounts until somebody claims it.
+            db.add(User(name="User", preferences="{}", settings={}))
+    _apply_schema_migrations(target_engine)
 
 
 def get_db():
@@ -172,6 +134,9 @@ def _apply_schema_migrations(target_engine=None) -> None:
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
         connection.commit()
         transaction = connection.begin()
+        # Python's sqlite3 opens a transaction for data changes only. Without this,
+        # every CREATE, ALTER and DROP below would commit by itself.
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
         try:
             connection.execute(text("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)"))
             if connection.execute(text("SELECT COUNT(*) FROM schema_version")).scalar() == 0:
@@ -274,13 +239,13 @@ def _rebuild_tasks(connection, first_user: int) -> None:
             COALESCE({col('is_flexible', '0')}, 0), COALESCE({col('conflict_flag', '0')}, 0), COALESCE({col('tags', "'[]'")}, '[]'),
             CASE WHEN {col('recurring', 'NULL')} IN ('daily','weekly','monthly') THEN {col('recurring', 'NULL')} ELSE NULL END,
             {col('recurring_end_date', 'NULL')},
-            CASE WHEN p.id IS NOT NULL AND p.user_id = COALESCE(t.user_id, :first_user) THEN t.parent_task_id ELSE NULL END,
+            CASE WHEN p.id IS NOT NULL AND {"p.user_id" if "user_id" in columns else ":first_user"} = COALESCE({col('user_id', 'NULL')}, :first_user) THEN {col('parent_task_id', 'NULL')} ELSE NULL END,
             COALESCE(u.id, :first_user), COALESCE({col('created_at', 'CURRENT_TIMESTAMP')}, CURRENT_TIMESTAMP),
             COALESCE({col('updated_at', col('created_at', 'CURRENT_TIMESTAMP'))}, CURRENT_TIMESTAMP),
             CASE WHEN COALESCE(t.completed, 0) <> 0 THEN COALESCE({col('completed_at', 'NULL')}, {col('updated_at', col('created_at', 'CURRENT_TIMESTAMP'))}, CURRENT_TIMESTAMP) ELSE NULL END
         FROM tasks_legacy t
-        LEFT JOIN users u ON u.id = t.user_id
-        LEFT JOIN tasks_legacy p ON p.id = t.parent_task_id"""), {"first_user": first_user})
+        LEFT JOIN users u ON u.id = {col('user_id', 'NULL')}
+        LEFT JOIN tasks_legacy p ON p.id = {col('parent_task_id', 'NULL')}"""), {"first_user": first_user})
     connection.execute(text("DROP TABLE tasks_legacy"))
 
 
@@ -343,7 +308,7 @@ def _rebuild_reminders(connection, first_user: int) -> None:
             COALESCE({col('updated_at', col('created_at', 'CURRENT_TIMESTAMP'))}, CURRENT_TIMESTAMP)
         FROM reminders_legacy r
         LEFT JOIN tasks t ON t.id = r.task_id
-        LEFT JOIN users u ON u.id = r.user_id"""), {"first_user": first_user})
+        LEFT JOIN users u ON u.id = {col('user_id', 'NULL')}"""), {"first_user": first_user})
     connection.execute(text("DROP TABLE reminders_legacy"))
 
 
@@ -386,7 +351,7 @@ def _rebuild_documents(connection, first_user: int) -> None:
             CASE WHEN {col('indexing_state', "'pending'")} IN ('pending','indexed','failed') THEN {col('indexing_state', "'pending'")} ELSE 'pending' END,
             {col('indexing_error', 'NULL')}, COALESCE({col('uploaded_at', 'CURRENT_TIMESTAMP')}, CURRENT_TIMESTAMP),
             COALESCE({col('updated_at', col('uploaded_at', 'CURRENT_TIMESTAMP'))}, CURRENT_TIMESTAMP)
-        FROM documents_legacy d LEFT JOIN users u ON u.id = d.user_id"""), {"first_user": first_user})
+        FROM documents_legacy d LEFT JOIN users u ON u.id = {col('user_id', 'NULL')}"""), {"first_user": first_user})
     connection.execute(text("DROP TABLE documents_legacy"))
 
 

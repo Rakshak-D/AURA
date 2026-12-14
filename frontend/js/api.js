@@ -36,7 +36,7 @@ async function send(method, path, { body, signal, raw } = {}) {
     response = await fetch(`/api${path}`, { method, headers, body: payload, signal, credentials: "same-origin" });
   } catch (error) {
     if (error.name === "AbortError") throw error;
-    throw new ApiError("AURA is not answering. Check that it is still running.", 0, "offline");
+    throw new ApiError("Aura is not answering. Check that it is still running.", 0, "offline");
   }
   if (response.ok) return raw ? response : response.status === 204 ? null : response.json();
   const found = await response.json().catch(() => null);
@@ -76,7 +76,8 @@ export async function signIn(identifier, password) {
   const found = await send("POST", "/auth/login", { body: { identifier, password } });
   token = found.access_token;
 }
-export const register = (identifier, password) => send("POST", "/auth/register", { body: { identifier, password } });
+export const registration = () => send("GET", "/auth/registration");
+export const register = (identifier, password, setup_code) => send("POST", "/auth/register", { body: { identifier, password, setup_code: setup_code || null } });
 export async function changePassword(current_password, new_password) {
   token = (await post("/auth/password", { current_password, new_password })).access_token;
 }

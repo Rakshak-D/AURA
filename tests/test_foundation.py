@@ -146,3 +146,15 @@ def test_environment_files_are_not_tracked():
 
     assert ".env" not in tracked
     assert ".env.example" in tracked or Path(PROJECT_DIR, ".env.example").exists()
+
+
+def test_a_second_start_notices_what_already_uses_the_port():
+    import socket
+
+    from backend.run_backend import who_answers
+
+    with socket.create_server(("127.0.0.1", 0)) as busy:
+        port = busy.getsockname()[1]
+        busy.settimeout(0)
+        assert who_answers("127.0.0.1", port) == "something else"
+    assert who_answers("127.0.0.1", port) is None

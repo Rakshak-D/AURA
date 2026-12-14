@@ -166,7 +166,10 @@ jobs:
       - name: Run deployment smoke test
         env:
           AUTH_SECRET_KEY: ci-only-secret-that-is-long-enough-for-tests-123456
-        run: python scripts/deployment_smoke.py --token-file "$RUNNER_TEMP/aura-token"
+        run: |
+          if python scripts/deployment_smoke.py; then echo "an account was created without the setup code"; exit 1; fi
+          code="$(docker compose logs aura | grep -oE 'setup code: [0-9A-F-]+' | tail -1 | cut -d' ' -f3)"
+          python scripts/deployment_smoke.py --token-file "$RUNNER_TEMP/aura-token" --setup-code "$code"
       - name: Restart and verify persistence
         env:
           AUTH_SECRET_KEY: ci-only-secret-that-is-long-enough-for-tests-123456

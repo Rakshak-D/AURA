@@ -289,6 +289,58 @@ def parse_when(text: str, now: datetime) -> When | None:
     return When(result, True, repeat, minutes, spans)
 
 
+_LATER = r"later|after|forwards?|back(?:wards?)?|out|delay\w*|postpon\w*"
+_EARLIER = r"earlier|before|sooner|bring \w+ (?:\w+ )*forwards?|up"
+
+
+def parse_shift(text: str, context: str = "") -> timedelta | None:
+    """Read "an hour later" or "back by 30 minutes" as a move relative to where something is.
+
+    ``context`` is the whole request, used when the phrase alone gives no
+    direction. "Push it back" is later and "bring it forward" is earlier.
+    """
+    m = re.fullmatch(
+        rf"\W*(?:to |by |push(?:ed)? |move[d]? |it |{_LATER}|{_EARLIER}|\s)*({_NUM_RE}) (minute|min|hour|hr|day|week)s?"
+        rf"(?: (?:{_LATER}|{_EARLIER}|than (?:now|planned)))*\W*", text.strip(), re.I,
+    )
+    if not m:
+        return None
+    for source in (text, context):
+        if re.search(r"\b(?:earlier|sooner|before)\b|\bbring\b.*\bforward", source, re.I):
+            sign = -1
+            break
+        if re.search(rf"\b(?:{_LATER}|push)\b", source, re.I):
+            sign = 1
+            break
+    else:
+        return None
+    unit = {"min": "minutes", "hou": "hours", "hr": "hours", "day": "days", "wee": "weeks"}[m[2].lower()[:3]]
+    return sign * timedelta(**{unit: _number(m[1].lower())})
+
+
+def shift_in(message: str) -> timedelta | None:
+    """The one relative move a whole message asks for, if there is exactly one."""
+    amount = rf"(?:{_NUM_RE}) (?:minute|min|hour|hr|day|week)s?"
+    found = [
+        m[1] or m[2]
+        for m in re.finditer(
+            rf"\b(?:by|back|forward|push \w+|delay \w+) ({amount})\b|\b({amount}) (?:{_LATER}|{_EARLIER})\b", message, re.I
+        )
+    ]
+    return parse_shift(found[0], message) if len(found) == 1 else None
+
+
+def ends_by(message: str, at: datetime) -> bool:
+    """Whether the message names this time as a limit ("two hours before lunch") and not as a start."""
+    for m in re.finditer(r"\bbefore\s+(?:my\s+|the\s+)?(?:(lunch|noon|midday)|(dinner|supper)|(\d{1,2})(?::([0-5]\d))?\s*(?:am|pm)?\b)", message, re.I):
+        midday, evening, hour, minute = m.groups()
+        if (midday and 11 <= at.hour <= 13) or (evening and 17 <= at.hour <= 20):
+            return True
+        if hour and int(hour) % 12 == at.hour % 12 and int(minute or 0) == at.minute:
+            return True
+    return False
+
+
 def _plausible_weekday(match: re.Match) -> bool:
     """"sun", "sat" and "wed" are also words; require context for short forms."""
     word = match[1]

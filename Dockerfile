@@ -21,6 +21,14 @@ RUN groupadd --gid "$APP_GID" aura \
     && mkdir -p /opt/aura /var/lib/aura/data \
     && chown -R aura:aura /opt/aura /var/lib/aura
 
+# Reading scans and photos is optional: docker compose build --build-arg WITH_OCR=true
+ARG WITH_OCR=false
+RUN if [ "$WITH_OCR" = "true" ]; then \
+        apt-get update \
+        && apt-get install --no-install-recommends -y tesseract-ocr \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 WORKDIR /opt/aura
 COPY --chown=aura:aura backend ./backend
 COPY --chown=aura:aura frontend ./frontend

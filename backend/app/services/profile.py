@@ -17,6 +17,7 @@ DEFAULTS: dict[str, object] = {
     "desktop_notifications": True,
     "ai_temperature": 0.4,
     "assistant_notes": "",
+    "ask_first": False,
 }
 _THEMES = {"light": "daybreak", "dark": "graphite"}
 

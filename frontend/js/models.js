@@ -4,6 +4,7 @@ import { del, get, post, put } from "./api.js";
 import { Confirm, Field, Problem, app, fail, html, toast, useEffect, useLoad, useState, useStore } from "./ui.js";
 
 const gigabytes = (bytes) => (bytes ? `${(bytes / 1e9).toFixed(1)} GB` : "");
+export const place = (locality) => ({ local: "on this computer", network: "on your network" }[locality] ?? "in the cloud");
 const refreshStatus = () => get("/settings/models/status").then((model) => app.set({ model }));
 
 // Prefer a model that can act; among those the largest one that plausibly fits.
@@ -67,8 +68,8 @@ export function LocalModels({ onDone, current }) {
 // What the conversation shows before any model is chosen.
 export function ModelSetup() {
   return html`<div class="setup">
-    <h2 class="voice">Let’s give me a voice.</h2>
-    <p>Your days, tasks, reminders and documents already work. To talk, I need a language model.</p>
+    <h2 class="voice">One thing before we talk.</h2>
+    <p>I need a language model to understand you and act. Your calendar, tasks and reminders already work without one.</p>
     <${LocalModels} />
     <p class="aside">Using a hosted model instead? <a href="#settings/model">Connect one in Settings</a>.</p>
   </div>`;
@@ -136,10 +137,10 @@ export function ModelSettings() {
   };
   const status = { ready: "ready", asleep: "ready, and loads into memory on first use", unavailable: "not reachable right now", blocked: "blocked, because it is in the cloud", none: "" }[model?.state];
   return html`
-    <p>${model?.model_id ? html`Aura talks with <strong>${model.model_id}</strong>, ${model.locality === "local" ? "on this computer" : "in the cloud"}: ${status}.` : "No model is chosen yet."}</p>
+    <p>${model?.model_id ? html`Aura talks with <strong>${model.model_id}</strong>, ${place(model.locality)}: ${status}.` : "No model is chosen yet."}</p>
     <${LocalModels} current=${{ chat: data.roles.chat?.model_id, embedding: data.roles.embedding?.model_id }} onDone=${() => { again(); toast("Saved."); }} />
     <label class="switch"><input type="checkbox" role="switch" checked=${data.local_only} onChange=${(e) => put("/settings/models/local-only", { enabled: e.target.checked }).then(() => { again(); refreshStatus(); }, fail)} />
-      <span>Keep everything on this computer<small>While this is on, AURA refuses to contact any model outside it.</small></span></label>
+      <span>Keep everything on this computer<small>While this is on, Aura refuses to contact any model outside it.</small></span></label>
     <h3>Other connections</h3>
     ${data.connections.map((item) => html`<${Connection} key=${item.id} item=${item} onChange=${again} />`)}
     ${adding

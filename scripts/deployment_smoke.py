@@ -49,6 +49,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--token-file")
+    parser.add_argument("--setup-code", help="from the output of AURA; needed for the first account of a container")
     args = parser.parse_args()
 
     ready = request(args.base_url, "/ready")
@@ -61,7 +62,7 @@ def main() -> int:
     else:
         identifier = f"ci-{uuid.uuid4().hex[:12]}@example.test"
         password = "deployment-smoke-password"
-        request(args.base_url, "/api/auth/register", "POST", {"identifier": identifier, "password": password})
+        request(args.base_url, "/api/auth/register", "POST", {"identifier": identifier, "password": password, "setup_code": args.setup_code})
         token = request(args.base_url, "/api/auth/login", "POST", {"identifier": identifier, "password": password})["access_token"]
         if args.token_file:
             with open(args.token_file, "w", encoding="utf-8") as output:

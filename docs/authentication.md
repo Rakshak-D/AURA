@@ -4,7 +4,22 @@ AURA uses local username/email identifiers, Argon2id password hashes through
 `pwdlib`, and short-lived HS256 bearer access tokens. Passwords and hashes are
 never returned by API responses or exports.
 
-`POST /api/auth/register` creates a user; `POST /api/auth/login` returns a
+`POST /api/auth/register` creates a user. Who may do that is set by
+`AURA_REGISTRATION`:
+
+| Value | Meaning |
+| --- | --- |
+| `first` (default) | Only until somebody has an account |
+| `open` | Anyone who can reach AURA |
+| `closed` | Nobody |
+
+In `first` mode, creating the account from this computer needs nothing more.
+From anywhere else it also needs the setup code that AURA prints when it starts
+without an account, so that a stranger on the network cannot claim it first. A
+new code is made at each start. `GET /api/auth/registration` tells the sign-in
+page which of these applies.
+
+`POST /api/auth/login` returns a
 bearer token; `GET /api/auth/me` returns the safe profile. Send the token as
 `Authorization: Bearer <token>` to protected APIs. Tokens contain only a user
 subject, issued-at, expiry, and `access` purpose. Each request resolves the
@@ -15,8 +30,12 @@ to `/api/auth`. `POST /api/auth/refresh` exchanges it for a new access token for
 30 days. It is bound to the password: `POST /api/auth/password` signs out every
 other browser. `POST /api/auth/logout` clears it.
 
-Existing pre-authentication development data is preserved. If its user has no login
-identifier, set `AUTH_BOOTSTRAP_TOKEN` out of band and call
+A forgotten password is replaced on the computer AURA runs on, with
+`python scripts/reset_password.py NAME`. Other browsers are signed out when their
+access token expires, at most 30 minutes later.
+
+Data from versions without accounts is preserved. If it belongs to one person,
+the first account takes it over. Otherwise set `AUTH_BOOTSTRAP_TOKEN` out of band and call
 `POST /api/auth/bootstrap` once with the token, identifier, and a new password.
 Bootstrap is rejected unless exactly one legacy user remains; no production
 password is hard-coded.

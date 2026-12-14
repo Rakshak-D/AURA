@@ -11,6 +11,11 @@ them. The useful ones:
 | --- | --- | --- |
 | `DATA_DIR` | `data` | Database, signing key, logs |
 | `PORT`, `HOST` | `8000`, `127.0.0.1` | Where it listens |
+| `AURA_REGISTRATION` | `first` | Who may create an account: `first`, `open`, `closed` |
+| `ALLOWED_HOSTS` | | Extra names AURA answers to |
+| `AURA_OLLAMA_URL` | `http://127.0.0.1:11434` | Where Ollama answers |
+| `AURA_OCR_LANGUAGES` | `eng` | Tesseract languages, such as `eng+deu` |
+| `AURA_TESSERACT_PATH` | found by itself | The Tesseract program |
 | `AURA_CONTEXT_WINDOW` | `8192` | Tokens the model may consider |
 | `AURA_MAX_OUTPUT_TOKENS` | `1200` | Longest single reply |
 | `AURA_MAX_STEPS` | `8` | Model turns for one message |
@@ -28,6 +33,13 @@ Without an embedding model, documents are searched by words only.
 Keys for hosted models need a place for the encryption key: Windows Credential
 Manager by itself, or elsewhere `AURA_PROVIDER_MASTER_KEY_FILE`, a file that
 holds 32 random bytes in base64. Without one, AURA refuses to store a key.
+
+## Scans and photos
+
+If Tesseract is installed, AURA reads pages without text and picture files with
+it, on this computer: up to 100 scanned pages per document. The document then
+says that it was read from pictures. Without Tesseract everything else works, and
+a scan is refused with that explanation instead of being stored empty.
 
 ## Health
 

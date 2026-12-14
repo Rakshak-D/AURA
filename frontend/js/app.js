@@ -4,16 +4,17 @@ import * as api from "./api.js";
 import { Aura, openConversation, refreshModel, talk } from "./aura.js";
 import { Day } from "./day.js";
 import { Ledger, Library, Memory } from "./keep.js";
+import { place } from "./models.js";
 import { Plan } from "./plan.js";
 import { Settings, saveSettings } from "./settings.js";
 import { Sheet } from "./sheets.js";
 import { Signal } from "./signal.js";
 import {
-  Field, Icon, Problem, Toasts, app, changed, dateKey, due, fail, html, moment, relativeDay, render, toasts, useCallback, useEffect,
+  Field, Icon, Problem, Toasts, Wordmark, app, changed, dateKey, due, fail, html, moment, relativeDay, render, toasts, useCallback, useEffect,
   useKey, useRef, useState, useStore, useWide, createStore,
 } from "./ui.js";
 
-const VIEWS = { day: "Day", plan: "Plan", library: "Library", memory: "Memory", ledger: "Ledger" };
+const VIEWS = { day: "Today", plan: "Tasks", library: "Documents", memory: "Memory", ledger: "Activity" };
 const route = () => location.hash.slice(1).split("/").map(decodeURIComponent);
 
 // --- reminders that have gone off ------------------------------------------------------
@@ -63,7 +64,7 @@ function useNotifications() {
           ring(item);
           changed();
           if (document.hidden && window.Notification?.permission === "granted") {
-            new Notification("Aura", { body: item.text, tag: `reminder-${item.id}`, icon: "/static/assets/aura.svg" }).onclick = () => focus();
+            new Notification("Aura", { body: item.text, tag: `reminder-${item.id}`, icon: "/static/assets/aura-192.png" }).onclick = () => focus();
           }
         }
       };
@@ -146,10 +147,9 @@ function Search({ onClose }) {
 function ModelNote() {
   const { model } = useStore(app);
   if (!model || model.state === "none") return null;
-  const place = model.locality === "local" ? "on this computer" : "in the cloud";
   const trouble = { unavailable: "not reachable", blocked: "blocked" }[model.state];
   return html`<a class="model ${trouble ? "trouble" : ""}" href="#settings/model" title="Choose a model">
-    ${model.model_id ?? "Model"} <span>${trouble ?? place}</span></a>`;
+    ${model.model_id ?? "Model"} <span>${trouble ?? place(model.locality)}</span></a>`;
 }
 
 function Frame() {
@@ -182,7 +182,7 @@ function Frame() {
   return html`<div class="frame" data-side=${side}>
     <a class="skip" href="#say" onClick=${(e) => { e.preventDefault(); app.set({ side: "aura" }); document.getElementById("say").focus(); }}>Talk to Aura</a>
     <header class="masthead">
-      <a class="wordmark" href="#day" aria-label="Aura, today">Aura</a>
+      <${Wordmark} href="#day" aria-label="Aura, today" />
       <nav aria-label="Your world">${Object.keys(VIEWS).map(link)}</nav>
       <div class="tools"><${ModelNote} />
         <button class="finder" onClick=${() => setSearching(true)} aria-label="Search, Control K"><${Icon} name="search" /><span>Search</span><kbd>Ctrl K</kbd></button>
@@ -204,33 +204,47 @@ function Frame() {
 
 function Door({ onEnter }) {
   const [isNew, setNew] = useState(false);
+  const [door, setDoor] = useState(null);
+  const [code, setCode] = useState("");
+  useEffect(() => {
+    api.registration().then((found) => { setDoor(found); setNew(found.open && found.first); }, () => setDoor({ open: false }));
+  }, []);
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [problem, setProblem] = useState("");
   const [busy, setBusy] = useState(false);
+  const [lost, setLost] = useState(false);
   const enter = async (event) => {
     event.preventDefault();
     setBusy(true);
     setProblem("");
     try {
-      if (isNew) await api.register(identifier, password);
+      if (isNew) await api.register(identifier, password, code);
       await api.signIn(identifier, password);
       await onEnter();
     } catch (error) {
-      setProblem(error.status === 401 ? "That name and password do not match." : error.status === 409 ? "That name is taken. Sign in instead?" : error.message);
+      setProblem(error.status === 401 ? "That name and password do not match." : error.status === 409 ? "That name is taken. Try signing in instead." : error.message);
       setBusy(false);
     }
   };
+  if (!door) return null;
+  const lead = !isNew ? "Sign in to pick up where you were."
+    : door.needs_code ? "Nobody has an account here yet. Aura printed a setup code where it was started; it shows that this Aura is yours."
+    : "Aura keeps your calendar, tasks, reminders and documents, and acts on them when you ask. All of it stays on the computer Aura runs on.";
   return html`<main class="door">
+    <${Wordmark} href="/" />
     <${Signal} state=${busy ? "thinking" : problem ? "failed" : "idle"} size=${260} />
     <form onSubmit=${enter}>
       <h1>${isNew ? "A quiet place for your days." : "Welcome back."}</h1>
-      <p class="lead">${isNew ? "Everything you tell Aura is kept on this computer, under this name." : "Sign in to pick up where you were."}</p>
+      <p class="lead">${lead}</p>
+      ${isNew && door.needs_code && html`<${Field} label="Setup code"><input name="setup-code" required autocomplete="off" spellcheck="false" placeholder="ABCD-1234-ABCD" value=${code} onInput=${(e) => setCode(e.target.value)} /><//>`}
       <${Field} label="Name or email"><input name="username" required minlength="3" maxlength="255" autocomplete="username" autocapitalize="none" value=${identifier} onInput=${(e) => setIdentifier(e.target.value)} /><//>
-      <${Field} label="Password" hint=${isNew ? "At least 8 characters. There is no way to recover it, so keep it somewhere." : null}><input name="password" type="password" required minlength="8" autocomplete=${isNew ? "new-password" : "current-password"} value=${password} onInput=${(e) => setPassword(e.target.value)} /><//>
+      <${Field} label="Password" hint=${isNew ? "At least 8 characters." : null}><input name="password" type="password" required minlength="8" autocomplete=${isNew ? "new-password" : "current-password"} value=${password} onInput=${(e) => setPassword(e.target.value)} /><//>
       <${Problem} text=${problem} />
-      <div class="row"><button class="button" disabled=${busy}>${isNew ? "Begin" : "Sign in"}</button>
-        <button type="button" class="link" onClick=${() => { setNew(!isNew); setProblem(""); }}>${isNew ? "I already have an account" : "Create an account"}</button></div>
+      <div class="row"><button class="button" disabled=${busy}>${isNew ? "Create account" : "Sign in"}</button>
+        ${(isNew ? !door.first : door.open) && html`<button type="button" class="link" onClick=${() => { setNew(!isNew); setProblem(""); }}>${isNew ? "I already have an account" : "Create an account"}</button>`}
+        ${!isNew && !lost && html`<button type="button" class="link faint" onClick=${() => setLost(true)}>Forgot password</button>`}</div>
+      ${!isNew && lost && html`<p class="aside">There is no email to send. On the computer Aura runs on, open a terminal in its folder and run <code>python scripts/reset_password.py</code>.</p>`}
     </form></main>`;
 }
 

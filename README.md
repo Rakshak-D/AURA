@@ -1,5 +1,16 @@
 # AURA
 
+**Retired · v1.0.0-archive**. The final offline-first implementation is on
+`feat/quiet-signal`. The earlier shell is preserved on `archive/a2-shell`.
+Use the tag for recovery. This snapshot receives no security updates.
+Provider availability, model quality, OCR and notifications depend on your
+local environment. The release includes no model weights or user data.
+
+For recovery, clone the tag, install the dependencies below and restore your
+private data directory (including the signing key and uploads) before launch.
+Keep the server stopped during restoration. Reconnect credentials held in
+the operating system key store if you move to another account.
+
 A private assistant for your days. AURA keeps your calendar, tasks, reminders,
 documents and a plain list of what it knows about you, and gives you one place
 to talk about all of it. It runs on your own computer, with a language model on
@@ -33,20 +44,25 @@ one. Everything except conversation works with no model at all.
 
 ## What it does
 
-- **Day.** Your hours as a ruler, with deadlines, reminders and time set aside
-  for work. It points out clashes and things that are late, and offers a fix.
-- **Plan.** Write "dentist Tuesday 4pm", "pay rent on the 1st" or "swim every
+- **Today.** Your hours as a ruler, with deadlines, reminders and time set aside
+  for work, and what is coming up after it. It points out clashes and things
+  that are late, and offers a fix.
+- **Tasks.** Write "dentist Tuesday 4pm", "pay rent on the 1st" or "swim every
   Tuesday 7am"; what will be saved is shown as you type.
-- **Library.** Add PDF, Word, Markdown or text. Aura answers from them and links
-  to the exact passage. Scanned pages without text cannot be read.
+- **Documents.** Add PDF, Word, Markdown or text. Aura answers from them and
+  links to the exact passage. Scans and photos work too if
+  [Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html) is
+  installed; AURA finds it by itself.
 - **Memory.** Every lasting fact Aura keeps about you, in words you can change or
   delete. There is no hidden profile.
-- **Ledger.** Everything Aura changed, with undo.
-- **Aura.** Ask, plan, write. It sees the day, task or document you have open.
+- **Activity.** Everything Aura changed, with undo.
+- **Aura.** Ask, plan, write, several things in one message if you like. It sees
+  the day, task or document you have open.
 
-Aura adds and moves things at once, because each can be undone. It asks before
-deleting anything, and before making any change suggested after it has read a
-document. Reminders reach you in the page and, on Windows, as a system
+Aura does what you plainly asked for at once, and you can undo it. It asks first
+before deleting, when it is unsure which thing you meant, when you only asked a
+question, and before any change suggested after it has read a document. Settings
+can make it ask before every change. Reminders reach you in the page and, on Windows, as a system
 notification while AURA is running, even with the page closed.
 
 `Ctrl K` searches everything. Enter sends, Shift+Enter starts a new line.
@@ -54,11 +70,13 @@ notification while AURA is running, even with the page closed.
 ## Your data
 
 Everything is in `data/` (or `DATA_DIR`). Upgrading from an older version
-migrates the database in place and first saves a copy as `aura.before-v7.db`.
+works on a copy, checks it, and only then puts it in place; the old database is
+kept beside it as `aura.before-v7.db`. If anything goes wrong, nothing changes.
 
 ```bash
 python scripts/backup.py backup my-backup.tar.gz
 python scripts/backup.py restore my-backup.tar.gz   # with AURA stopped
+python scripts/reset_password.py                    # if you forgot your password
 ```
 
 Settings also offers everything AURA holds about you as JSON. Keys for hosted
@@ -85,11 +103,14 @@ More: [the assistant and its limits](docs/ai-security.md),
 
 ## Limits worth knowing
 
-- Small local models make mistakes. AURA shows what was really done, withdraws
-  claims no action supports, and keeps undo close, but check what matters.
+- Small local models make mistakes. AURA shows what was really done, says which
+  part of a request was not, withdraws claims no action supports, and keeps undo
+  close, but check what matters.
+- Text read from a scan can contain wrong words; AURA marks such documents.
 - It does not connect to outside calendars or email.
-- Anyone who can reach the address can create an account. The default address is
-  this computer only. Before opening it wider, read
+- AURA answers only on this computer, and only its first visitor can create an
+  account, unless you change that. Before opening it wider, read
   [docs/deployment.md](docs/deployment.md).
 
 MIT License. See [LICENSE](LICENSE).
+

@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import time
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from sqlalchemy.exc import IntegrityError
 
+from ..config import config
 from ..database import utc_now
+from ..exposure import is_this_computer
 from ..models.sql_models import (
     ModelRoleSelection,
     ProviderCapabilityCache,
@@ -25,13 +28,12 @@ from .contracts import (
     ProviderId,
 )
 from .errors import ProviderError, ProviderErrorCode, normalize_provider_error
-from .endpoint_policy import _parse_endpoint
+from .endpoint_policy import EndpointPolicy, _parse_endpoint
 from .ollama import OllamaAdapter
 from .openai_compatible import OpenAICompatibleAdapter
 from .secret_store import SecretStore, build_production_secret_store
 from .transport import ProviderTransport, TransportLimits
 
-OLLAMA_DEFAULT_URL = "http://127.0.0.1:11434"
 FUNCTIONAL_PROVIDER_TYPES = (ProviderId.OLLAMA, ProviderId.OPENAI_COMPATIBLE)
 _CAPABILITY_FIELDS = (
     "tools",
@@ -67,8 +69,12 @@ def _safe_identifier(value: str, *, maximum: int = 512) -> str:
 
 def _public_locality(connection: ProviderConnection) -> str:
     """Return the configured source class without consulting client input."""
-    if connection.provider_type == ProviderId.OLLAMA.value:
+    if connection.provider_type == ProviderId.OLLAMA.value and connection.base_url != config.ollama_url:
         return "local"
+    if connection.provider_type == ProviderId.OLLAMA.value:
+        # The host of a container is still this computer; any other address is not.
+        named = (urlsplit(config.ollama_url).hostname or "") in ("localhost", "host.docker.internal")
+        return "local" if named or is_this_computer(urlsplit(config.ollama_url).hostname) else "network"
     try:
         host = (connection.base_url or "").split("://", 1)[1].split("/", 1)[0]
         host = host.rsplit("@", 1)[-1]
@@ -95,7 +101,8 @@ class ProviderService:
         # A cold local model can take a minute to produce its first token on a
         # laptop, so allow far longer silences than a hosted API would need.
         self.transport = transport or ProviderTransport(
-            limits=TransportLimits(read_timeout=180.0, max_stream_duration=600.0)
+            endpoint_policy=EndpointPolicy(ollama_endpoint=config.ollama_url),
+            limits=TransportLimits(read_timeout=180.0, max_stream_duration=600.0),
         )
         self.secret_store = secret_store or build_production_secret_store()
 
@@ -221,7 +228,7 @@ class ProviderService:
         if token_limit_parameter not in {"max_tokens", "max_completion_tokens"}:
             raise ProviderError(ProviderErrorCode.INCOMPLETE_CONFIGURATION)
         if provider is ProviderId.OLLAMA:
-            base_url = base_url or OLLAMA_DEFAULT_URL
+            base_url = base_url or config.ollama_url
         if not isinstance(base_url, str) or not base_url.strip() or len(base_url) > 2048:
             raise ProviderError(ProviderErrorCode.INCOMPLETE_CONFIGURATION)
         base_url = base_url.strip()
@@ -486,7 +493,7 @@ class ProviderService:
             connection_id="detect",
             provider_id=ProviderId.OLLAMA,
             config_revision=0,
-            base_url=OLLAMA_DEFAULT_URL,
+            base_url=config.ollama_url,
         )
         adapter = OllamaAdapter(self.transport)
         try:
@@ -521,7 +528,7 @@ class ProviderService:
             .filter_by(
                 user_id=user_id,
                 provider_type=ProviderId.OLLAMA.value,
-                base_url=OLLAMA_DEFAULT_URL,
+                base_url=config.ollama_url,
                 deleted_at=None,
             )
             .first()

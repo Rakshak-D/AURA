@@ -214,14 +214,14 @@ def brief(user: User, day: date, items: list[Item]) -> str:
             gap = int((ahead.start - now).total_seconds() // 60)
             sentences.append(f"{ahead.title} at {ahead.start:%H:%M}, {'in ' + spoken(gap) if gap else 'any moment'}.")
         elif not current:
-            sentences.append("Nothing else is fixed today." if commitments else "Nothing is fixed today.")
+            sentences.append("Nothing else on the calendar today." if commitments else "Nothing on the calendar today.")
     elif commitments:
         first = commitments[0]
         sentences.append(
             f"{_upper(count(len(commitments), 'commitment'))}, starting with {first.title} at {first.start:%H:%M}."
         )
     else:
-        sentences.append("Nothing is fixed yet.")
+        sentences.append("Nothing on the calendar yet.")
     if due:
         sentences.append(f"{due[0].title} is due." if len(due) == 1 else f"{_upper(count(len(due), 'task'))} are due.")
     if work and not any(i.start <= now < i.end for i in work):
@@ -299,12 +299,30 @@ def notices(db: Session, user: User) -> list[dict[str, object]]:
     return result[:3]
 
 
+def coming_up(db: Session, user: User, day: date, *, days: int = 7, most: int = 5) -> list[dict[str, object]]:
+    """The next things after ``day``, leaving out what happens every week anyway."""
+    found = []
+    for offset in range(1, days + 1):
+        current = day + timedelta(days=offset)
+        for item in items_for(db, user, current):
+            # An event that runs past midnight is listed on the day it begins.
+            if item.kind != "routine" and not item.done and item.start.date() == current and len(found) < most:
+                found.append(item.as_dict())
+        if len(found) == most:
+            break
+    return found
+
+
 def week_load(db: Session, user: User, day: date) -> list[dict[str, object]]:
-    """Busy minutes and deadline counts for the week containing ``day``."""
-    monday = day - timedelta(days=day.weekday())
+    """Busy minutes and deadline counts for seven days around ``day``.
+
+    Weeks are counted from today, so what is shown first is what is still to come.
+    """
+    today = local_now(user).date()
+    first = today + timedelta(days=(day - today).days // 7 * 7)
     result = []
     for offset in range(7):
-        current = monday + timedelta(days=offset)
+        current = first + timedelta(days=offset)
         items = items_for(db, user, current)
         result.append(
             {

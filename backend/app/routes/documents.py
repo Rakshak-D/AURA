@@ -12,7 +12,7 @@ from ..config import config
 from ..database import get_db
 from ..models.sql_models import Document, DocumentChunk
 from ..providers.service import ProviderService, get_provider_service
-from ..services import library
+from ..services import library, ocr
 from ..utils.security import sanitize_filename
 
 router = APIRouter(tags=["library"])
@@ -26,6 +26,7 @@ _CONTENT_TYPES = {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "application/octet-stream",
     },
+    **{suffix: {"image/png", "image/jpeg", "image/webp", "image/tiff", "application/octet-stream"} for suffix in ocr.IMAGE_TYPES},
 }
 
 
@@ -38,7 +39,7 @@ def _validated_filename(raw_name: str | None) -> tuple[str, str]:
     filename = sanitize_filename(normalized, max_length=200)
     suffix = PurePath(filename).suffix.lower()
     if suffix not in _CONTENT_TYPES:
-        raise HTTPException(status_code=415, detail="AURA reads PDF, Word (.docx), Markdown and text files.")
+        raise HTTPException(status_code=415, detail="Aura reads PDF, Word (.docx), Markdown, text and picture files.")
     return filename, suffix
 
 
@@ -52,7 +53,7 @@ def _owned(db: Session, user_id: int, document_id: int) -> Document:
 def _views(db: Session, user_id: int, document_id: int | None = None) -> list[dict[str, object]]:
     query = (
         db.query(
-            Document.id, Document.filename, Document.file_type, Document.uploaded_at,
+            Document.id, Document.filename, Document.file_type, Document.uploaded_at, Document.indexing_error.label("note"),
             func.length(Document.content).label("characters"),
             func.count(DocumentChunk.id).label("passages"),
             func.count(DocumentChunk.embedding_model_id).label("embedded"),
@@ -68,7 +69,7 @@ def _views(db: Session, user_id: int, document_id: int | None = None) -> list[di
         {
             "id": row.id, "filename": row.filename, "file_type": row.file_type,
             "uploaded_at": row.uploaded_at.isoformat(), "characters": row.characters,
-            "passages": row.passages, "embedded": row.embedded,
+            "passages": row.passages, "embedded": row.embedded, "note": row.note,
         }
         for row in query
     ]
@@ -98,7 +99,7 @@ async def add_document(
     if db.query(Document.id).filter_by(user_id=user_id, filename=filename).first():
         raise HTTPException(status_code=409, detail=f"{filename} is already in the library.")
     try:
-        content = await asyncio.to_thread(library.extract_text, raw, suffix)
+        content, note = await asyncio.to_thread(library.extract_text, raw, suffix)
     except library.UnreadableDocument as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
     if len(content) > MAX_TEXT:
@@ -107,6 +108,7 @@ async def add_document(
     db.add(row)
     db.flush()
     library.build_passages(db, row)
+    row.indexing_error = note
     db.commit()
     # Searchable by keyword now; meaning-based search follows if a model is set.
     background.add_task(library.embed_missing, user_id, service)

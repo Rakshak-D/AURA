@@ -25,9 +25,10 @@ HISTORY_TOKENS = 2400
 # given a list of prohibitions.
 _RULES = """You are Aura, a private assistant. You act through tools. Only a tool call changes anything: words alone save nothing.
 
-When the user states a deadline, appointment, reminder, preference, or that something is finished, call the matching tool at once. Do not ask first.
+When the user states a deadline, appointment, reminder, preference, or that something is finished, call the matching tool at once. Do not ask first. If they ask for several things, call a tool for every one of them.
 - something to do, or due by a day: add_task. Time to work on an existing task: plan_task.
 - an appointment, class or meeting: add_event. "Remind me": set_reminder.
+- to delete, remove, cancel or get rid of something: remove. Finished is different: complete_task.
 - "Remember …", or a lasting preference or fact about them: save_memory.
 - a question about their own papers or files: search_library, and answer only from the result, naming the document.
 - what was said in an earlier conversation: recall.
@@ -73,6 +74,15 @@ def system_prompt(db: Session, user: User, message: str, focus: dict | None) -> 
     if view := _focus_line(db, user, focus):
         parts.append(view)
     return "\n\n".join(parts)
+
+
+def focus_title(db: Session, user: User, focus: dict | None) -> str:
+    """The name of what is open on the screen, so "this" counts as naming it."""
+    kind, value = (focus or {}).get("kind"), (focus or {}).get("id")
+    column = {"task": Task.title, "document": Document.filename}.get(kind)
+    if column is None or not isinstance(value, int):
+        return ""
+    return db.query(column).filter_by(id=value, user_id=user.id).scalar() or ""
 
 
 def _focus_line(db: Session, user: User, focus: dict | None) -> str | None:

@@ -460,7 +460,7 @@ class OllamaAdapter:
         if request.options.keep_alive is not None:
             payload["keep_alive"] = request.options.keep_alive
         if request.options.json_mode:
-            payload["format"] = "json"
+            payload["format"] = dict(request.options.json_schema) if request.options.json_schema else "json"
         if request.tools:
             payload["tools"] = _request_tools(tuple(request.tools))
         return payload

@@ -362,7 +362,7 @@ def aura(browser_session, browser_account):
 
 def _choose_model(page) -> None:
     page.get_by_role("button", name="Start with this").click()
-    page.get_by_placeholder("Say what you need").wait_for()
+    page.get_by_placeholder("Ask Aura, or say what to do").wait_for()
 
 
 def _say(page, text: str) -> None:
@@ -383,19 +383,19 @@ def test_a_new_account_chooses_a_model_acts_and_takes_it_back(aura):
     _say(page, "I need to renew my passport in three days")
     page.locator(".action.done", has_text="Renew passport").wait_for()
     page.get_by_text("Added to your plan.").wait_for()
-    _open(page, "Plan")
+    _open(page, "Tasks")
     page.locator(".task", has_text="Renew passport").wait_for()
-    _open(page, "Ledger")
+    _open(page, "Activity")
     page.locator(".entry", has_text="Renew passport").get_by_role("button", name="Undo").click()
     page.locator(".entry.undone", has_text="Renew passport").wait_for()
-    _open(page, "Plan")
+    _open(page, "Tasks")
     page.get_by_text("Nothing to do yet.").wait_for()
 
 
 def test_a_deletion_waits_through_a_reload_and_a_session_outlives_it(aura):
     page, model = aura.page, aura.application.provider_transport
     _choose_model(page)
-    _open(page, "Plan")
+    _open(page, "Tasks")
     page.locator("#capture").fill("Water the fern tomorrow")
     page.locator(".preview", has_text="tomorrow").wait_for()
     page.keyboard.press("Enter")
@@ -453,7 +453,7 @@ def test_time_is_edited_directly_and_found_again(aura):
 def test_documents_and_answers_are_shown_as_text_never_run(aura):
     page, model = aura.page, aura.application.provider_transport
     _choose_model(page)
-    _open(page, "Library")
+    _open(page, "Documents")
     hostile = "# Pets\nOne cat is allowed in the flat.\n\n<img src=x onerror=window.ran=1><script>window.ran=1</script>"
     page.locator("input[type=file]").set_input_files({"name": "lease.md", "mimeType": "text/markdown", "buffer": hostile.encode()})
     page.locator(".documents a", has_text="lease.md").wait_for()

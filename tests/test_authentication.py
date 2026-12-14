@@ -2,9 +2,11 @@ from datetime import datetime, timedelta, timezone
 
 import jwt
 import pytest
-from backend.app import main
+from backend.app import exposure, main
 from backend.app.config import config
 from backend.app.models.sql_models import Reminder, Task, User
+from scripts import reset_password
+from starlette.testclient import TestClient
 
 
 def register(client, identifier):
@@ -49,6 +51,67 @@ def test_duplicate_and_invalid_login_are_rejected(auth_client):
         ).status_code
         == 401
     )
+
+
+def _state(client):
+    return client.get("/api/auth/registration").json()
+
+
+def _attempt(client, identifier, code=None):
+    body = {"identifier": identifier, "password": "correct horse battery", "setup_code": code}
+    return client.post("/api/auth/register", json=body)
+
+
+def test_aura_belongs_to_its_first_account(auth_client, monkeypatch):
+    client, factory = auth_client
+    monkeypatch.setattr(config, "registration", "first")
+    with factory() as db:
+        owner = User(name="User")  # what a version without accounts left behind
+        db.add(owner)
+        db.flush()
+        db.add(Task(title="From before accounts", user_id=owner.id))
+        db.commit()
+    # The test client is not this computer, so it stands for another device on the network.
+    assert _state(client) == {"open": True, "first": True, "needs_code": True}
+    assert _attempt(client, "intruder").status_code == 403
+    assert _attempt(client, "intruder", "AAAA-BBBB-CCCC").status_code == 403
+    assert _attempt(client, "owner", exposure._setup_code.lower().replace("-", " ")).status_code == 201
+    _, headers = login(client, "owner")
+    assert [task["title"] for task in client.get("/api/tasks", headers=headers).json()] == ["From before accounts"]
+    assert _state(client) == {"open": False, "first": False, "needs_code": False}
+    refused = _attempt(client, "second", exposure._setup_code)
+    assert refused.status_code == 403 and "turned off" in refused.json()["detail"]
+    with factory() as db:
+        assert db.query(User).count() == 1
+
+
+def test_this_computer_needs_no_code_and_registration_can_be_closed(auth_client, monkeypatch):
+    client, _ = auth_client
+    monkeypatch.setattr(config, "registration", "closed")
+    assert _attempt(client, "anyone").status_code == 403
+    monkeypatch.setattr(config, "registration", "first")
+    with TestClient(main.app, client=("127.0.0.1", 5000)) as here:
+        assert _state(here)["needs_code"] is False
+        assert _attempt(here, "owner").status_code == 201
+
+
+@pytest.mark.parametrize(("host", "served"), [
+    ("127.0.0.1:8000", True), ("localhost:8000", True), ("[::1]:8000", True), ("192.168.1.20:8000", True),
+    ("evil.example", False), ("127.0.0.1.evil.example", False), ("", False),
+])
+def test_unknown_names_are_not_answered(auth_client, host, served):
+    client, _ = auth_client
+    assert (client.get("/api/auth/registration", headers={"Host": host}).status_code == 200) is served
+
+
+def test_a_forgotten_password_is_reset_from_the_computer_itself(auth_client, monkeypatch):
+    client, factory = auth_client
+    register(client, "alice@example.com")
+    login(client, "alice@example.com")
+    monkeypatch.setattr(reset_password, "SessionLocal", factory)
+    assert reset_password.reset("Alice@example.com", "a new password") and not reset_password.reset("nobody", "a new password")
+    assert client.post("/api/auth/refresh").status_code == 401  # signed out in every browser
+    assert client.post("/api/auth/login", json={"identifier": "alice@example.com", "password": "a new password"}).status_code == 200
 
 
 def test_legacy_user_can_be_claimed_only_with_bootstrap_token(auth_client, monkeypatch):

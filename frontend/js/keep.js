@@ -33,7 +33,7 @@ function Reader({ id, position }) {
     <header><a class="link" href="#library">All documents</a>
       <${Confirm} sure="Delete for good" onConfirm=${remove}>Delete<//></header>
     <h1>${data.filename}</h1>
-    <p class="aside">Added ${relativeDay(data.uploaded_at)}. Ask Aura about it; it is what “this” means while it is open.</p>
+    <p class="aside">Added ${relativeDay(data.uploaded_at)}. While it is open, you can ask Aura about “this”.${data.note ? ` ${data.note}` : ""}</p>
     <article class="document">${at
       ? html`${headed(data.text.slice(0, at[0]))}<mark ref=${target}>${headed(data.text.slice(...at))}</mark>${headed(data.text.slice(at[1]))}`
       : headed(data.text)}</article>
@@ -42,7 +42,11 @@ function Reader({ id, position }) {
 }
 
 // Markdown headings read as headings; everything else is shown exactly as written.
-const headed = (text) => text.split(/^(#{1,6} .*)$/m).map((piece, i) => (i % 2 ? html`<strong>${piece.replace(/^#+ /, "")}</strong>` : piece));
+const headed = (text) => text.split(/^(#{1,6} .*|--- Page \d+ ---)$/m).map((piece, i) => {
+  if (i % 2 === 0) return piece;
+  const page = piece.match(/^--- (Page \d+) ---$/);
+  return page ? html`<span class="page">${page[1]}</span>` : html`<strong>${piece.replace(/^#+ /, "")}</strong>`;
+});
 
 // Passages have tidied spaces, so match on words rather than exact characters.
 function findPassage(text, passage) {
@@ -55,7 +59,7 @@ function findPassage(text, passage) {
 }
 
 export function Library({ id, position }) {
-  const { version } = useStore(app);
+  const { version, settings } = useStore(app);
   const { data, error } = useLoad(() => get("/documents"), [version]);
   const [adding, setAdding] = useState([]);
   const [over, setOver] = useState(false);
@@ -81,11 +85,11 @@ export function Library({ id, position }) {
   };
   return html`<div class="view library ${over ? "over" : ""}" onDragOver=${(event) => { event.preventDefault(); setOver(true); }}
       onDragLeave=${(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOver(false); }} onDrop=${drop}>
-    <h1>Library</h1>
+    <h1>Documents</h1>
     <div class="row">
       <button class="button" onClick=${() => picker.current.click()}>Add documents</button>
-      <span class="aside">or drop them anywhere here. PDF, Word, Markdown or text.</span>
-      <input ref=${picker} type="file" hidden multiple accept=".pdf,.docx,.md,.txt" onChange=${(event) => { add([...event.target.files]); event.target.value = ""; }} />
+      <span class="aside">or drop them anywhere here. PDF, Word, text${settings?.ocr_available ? ", scans and photos" : " and Markdown"}.</span>
+      <input ref=${picker} type="file" hidden multiple accept=".pdf,.docx,.md,.txt,.png,.jpg,.jpeg,.webp,.tif,.tiff" onChange=${(event) => { add([...event.target.files]); event.target.value = ""; }} />
     </div>
     ${error && html`<${Problem} text=${error} />`}
     <ul class="documents">
@@ -93,7 +97,8 @@ export function Library({ id, position }) {
       ${data?.map((row) => html`<li key=${row.id}><a href="#library/${row.id}">
         <span class="title">${row.filename}</span>
         <span class="facts"><span>${relativeDay(row.uploaded_at)}</span><span>about ${Math.max(1, Math.round(row.characters / 1800))} page${row.characters > 2700 ? "s" : ""}</span>
-        ${row.embedded > 0 && row.embedded < row.passages && html`<span>learning it, ${Math.round((row.embedded / row.passages) * 100)}%</span>`}</span></a></li>`)}
+        ${row.embedded > 0 && row.embedded < row.passages && html`<span>preparing it for search, ${Math.round((row.embedded / row.passages) * 100)}%</span>`}
+        ${row.note && html`<span>${row.note}</span>`}</span></a></li>`)}
     </ul>
     ${data && !data.length && !adding.length && html`<${Empty} title="Nothing here yet.">
       Add a lease, lecture notes or a report, then ask about it. Aura answers from the text and shows you the passage.<//>`}
@@ -139,7 +144,7 @@ export function Memory() {
     try { await post("/memories", { content: text }); setText(""); changed(); } catch (problem) { fail(problem); }
   };
   return html`<div class="view memory"><h1>Memory</h1>
-    <p class="lead">This is everything Aura keeps in mind about you, word for word. Change or remove any of it.</p>
+    <p class="lead">These are the notes Aura keeps in mind when it answers you. Nothing is added without you seeing it, and you can change or remove any of it.</p>
     <form class="capture" onSubmit=${add}><input aria-label="Something to remember" placeholder="Something worth remembering" maxlength="500" value=${text} onInput=${(e) => setText(e.target.value)} /></form>
     ${error && html`<${Problem} text=${error} />`}
     <ul class="memories">${data?.map((item) => html`<${Remembered} key=${item.id + item.content} item=${item} />`)}</ul>
@@ -163,8 +168,8 @@ export function Ledger() {
   const { data, error } = useLoad(() => get("/ledger"), [version]);
   const [older, setOlder] = useState(null);
   useEffect(() => setOlder(null), [version]);
-  if (error && !data) return html`<div class="view"><h1>Ledger</h1><${Problem} text=${error} /></div>`;
-  if (!data) return html`<div class="view"><h1>Ledger</h1></div>`;
+  if (error && !data) return html`<div class="view"><h1>Activity</h1><${Problem} text=${error} /></div>`;
+  if (!data) return html`<div class="view"><h1>Activity</h1></div>`;
   const entries = [...data.entries, ...(older?.entries ?? [])];
   const more = older ? older.more : data.more;
   const days = new Map();
@@ -173,8 +178,8 @@ export function Ledger() {
     days.set(key, [...(days.get(key) ?? []), entry]);
   }
   const word = (entry) => ({ proposed: "Waiting for you", declined: "Declined", failed: "Not done", undone: "Undone", done: entry.data.changed === false ? "No change needed" : "" }[entry.status]);
-  return html`<div class="view ledger"><h1>Ledger</h1>
-    <p class="lead">What Aura changed, and what you deleted or finished. Most of it can be taken back.</p>
+  return html`<div class="view ledger"><h1>Activity</h1>
+    <p class="lead">Everything Aura changed for you, and what you finished or deleted yourself. Most of it can be undone.</p>
     <${Finished} days=${data.finished} />
     ${[...days].map(([key, list]) => html`<section class="group" key=${key}><h2>${upper(relativeDay(list[0].at))}</h2><ul>
       ${list.map((entry) => html`<li key=${entry.id} class="entry ${entry.status}"><time>${clock(entry.at)}</time>

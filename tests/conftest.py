@@ -46,6 +46,8 @@ class SyntheticProviderTransport:
         self.next_stream_behavior: str | None = None
         # Queued assistant turns: text, or a list of (tool name, arguments).
         self.script: list[object] = []
+        # Answer to the separate request that lists the parts of a message.
+        self.checklist: dict[str, object] = {"items": []}
         self.loaded_models = ["qwen2.5:latest"]
         self.streams_closed_event = threading.Event()
         self.release_slow_stream = threading.Event()
@@ -116,6 +118,11 @@ class SyntheticProviderTransport:
             value = {"model": model_id, "embeddings": [vector]}
         elif path.endswith("/v1/models"):
             value = {"data": [{"id": "gpt-test"}, {"id": "gpt-test-2"}]}
+        elif path.endswith("/api/chat") and isinstance(json.loads(body).get("format"), dict):
+            value = {
+                "model": model_id, "done": True, "done_reason": "stop",
+                "message": {"role": "assistant", "content": json.dumps(self.checklist)},
+            }
         elif path.endswith("/api/chat"):
             value = {
                 "model": model_id,
@@ -332,6 +339,8 @@ def isolated_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterato
     monkeypatch.setattr(config, "uploads_dir", uploads_dir)
     monkeypatch.setattr(config, "logs_dir", logs_dir)
     monkeypatch.setattr(config, "reminder_scheduler_enabled", False)
+    monkeypatch.setattr(config, "registration", "open")
+    monkeypatch.setattr(config, "allowed_hosts", "testserver")
     monkeypatch.setattr(config, "auth_secret_key", "test-secret-key-with-at-least-32-bytes")
     from backend.app.utils.security import limiter
 

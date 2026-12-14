@@ -3,7 +3,7 @@
 import { get, post, put } from "./api.js";
 import { undo } from "./aura.js";
 import {
-  Icon, Problem, addDays, app, changed, clock, dayDate, dayName, dayShort, fail, html, toast, today,
+  Icon, Problem, addDays, app, changed, clock, dayDate, dayName, dayShort, fail, html, relativeDay, toast, today, upper,
   useEffect, useLoad, useRef, useState, useStore,
 } from "./ui.js";
 
@@ -61,8 +61,8 @@ export async function completeTask(id, done = true) {
 
 function Week({ data, current }) {
   const most = Math.max(240, ...data.week.map((day) => day.busy_minutes));
-  return html`<nav class="week" aria-label="This week">
-    <a class="icon-button" href="#day/${addDays(current, -7)}" aria-label="Previous week"><${Icon} name="left" /></a>
+  return html`<nav class="week" aria-label="Seven days">
+    <a class="icon-button" href="#day/${addDays(current, -7)}" aria-label="Seven days back"><${Icon} name="left" /></a>
     <ol>${data.week.map((day) => html`<li key=${day.date}>
       <a href=${day.date === data.today ? "#day" : `#day/${day.date}`} aria-current=${day.date === current ? "date" : undefined}
         class=${day.date === data.today ? "today" : ""}
@@ -72,8 +72,16 @@ function Week({ data, current }) {
         <span class="load"><i style=${{ transform: `scaleX(${day.busy_minutes / most})` }}></i></span>
         <span class="dues">${Array.from({ length: Math.min(day.due, 4) }, () => html`<i></i>`)}</span>
       </a></li>`)}</ol>
-    <a class="icon-button" href="#day/${addDays(current, 7)}" aria-label="Next week"><${Icon} name="right" /></a>
+    <a class="icon-button" href="#day/${addDays(current, 7)}" aria-label="Seven days on"><${Icon} name="right" /></a>
   </nav>`;
+}
+
+function ComingUp({ items }) {
+  if (!items.length) return null;
+  const note = (item) => [item.all_day ? "due" : item.start.slice(11, 16), item.kind === "reminder" ? "reminder" : item.kind === "work" ? "time set aside" : item.kind === "deadline" && !item.all_day ? "due" : item.detail];
+  return html`<section class="group ahead"><h2>Coming up</h2><ul class="plain-list">${items.map((item) => html`
+    <li key=${item.kind + item.id}><button class="text" onClick=${() => openItem(item)}>
+      <time>${upper(relativeDay(item.start))}</time><span class="title">${item.title}</span><span class="facts">${note(item).filter(Boolean).join(", ")}</span></button></li>`)}</ul></section>`;
 }
 
 function NewEntry({ date, at, onClose }) {
@@ -194,6 +202,7 @@ export function Day({ date: asked }) {
         <input type="checkbox" class="check" checked=${item.done} aria-label="Finish ${item.title}" onChange=${(e) => completeTask(item.id, e.target.checked).catch(fail)} />
         <button class="text" onClick=${() => openItem(item)}>${item.title}</button></li>`)}</ul></section>`}
     <${Ruler} data=${data} date=${shown} key=${shown} />
-    <p class="aside">${shown >= data.today ? "Click an empty time to add something, or tell Aura." : ""}</p>
+    <p class="aside">${shown >= data.today ? "Choose an empty time above to add something there, or tell Aura." : ""}</p>
+    <${ComingUp} items=${data.ahead} />
   </div>`;
 }

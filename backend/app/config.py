@@ -1,8 +1,10 @@
 """Typed, side-effect-free application configuration."""
 
 import logging
+import re
 import secrets
 from pathlib import Path
+from typing import Literal
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -49,6 +51,16 @@ class Settings(BaseSettings):
         default="http://127.0.0.1:8000,http://localhost:8000",
         validation_alias="ALLOWED_ORIGINS",
     )
+    # Extra names AURA may be addressed by, besides localhost, plain addresses and ALLOWED_ORIGINS.
+    allowed_hosts: str = Field(default="", validation_alias="ALLOWED_HOSTS")
+    # first: only until somebody has an account. open: anybody who can reach AURA. closed: nobody.
+    registration: Literal["first", "open", "closed"] = Field(default="first", validation_alias="AURA_REGISTRATION")
+    # Where this computer's Ollama answers. Only whoever runs AURA can set it.
+    ollama_url: str = Field(default="http://127.0.0.1:11434", validation_alias="AURA_OLLAMA_URL")
+
+    # Tesseract is found by itself in the usual places. Languages are its own codes, joined with "+".
+    tesseract_path: str | None = Field(default=None, validation_alias="AURA_TESSERACT_PATH")
+    ocr_languages: str = Field(default="eng", validation_alias="AURA_OCR_LANGUAGES")
 
     max_upload_size: int = 50 * 1024 * 1024
     reminder_scheduler_enabled: bool = Field(default=True, validation_alias="REMINDER_SCHEDULER_ENABLED")
@@ -73,6 +85,19 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_secret_file(cls, value: object) -> object:
         return None if value is None or not str(value).strip() else value
+
+    @field_validator("registration", mode="before")
+    @classmethod
+    def normalize_registration(cls, value: object) -> object:
+        return str(value).strip().lower() or "first" if isinstance(value, str) else value
+
+    @field_validator("ollama_url")
+    @classmethod
+    def validate_ollama_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/") or "http://127.0.0.1:11434"
+        if not re.fullmatch(r"https?://(?:[a-z0-9.-]+|\[[0-9a-f:]+\])(?::\d{1,5})?", value, re.I):
+            raise ValueError("AURA_OLLAMA_URL must be an address like http://host.docker.internal:11434")
+        return value
 
     @field_validator("port")
     @classmethod

@@ -44,10 +44,21 @@ curl http://127.0.0.1:8000/health
 curl http://127.0.0.1:8000/ready
 ```
 
+The first account needs the setup code from the log, because inside a container
+every visitor looks like another device:
+
+```bash
+docker compose logs aura | grep "setup code"
+```
+
+After that nobody else can register; `AURA_REGISTRATION=open` changes it. See
+[authentication.md](authentication.md).
+
 Compose publishes only `127.0.0.1:8000` by default. For LAN access, set
 `AURA_BIND_ADDRESS` explicitly and use an explicit `ALLOWED_ORIGINS` list. Do
 not bind the service publicly without HTTPS, firewall rules, and a strong
-secret.
+secret. AURA refuses requests sent to a name it does not know: addresses,
+`localhost` and the names in `ALLOWED_ORIGINS` work, others go in `ALLOWED_HOSTS`.
 
 The container runs one Uvicorn worker with reload disabled. `health` is a
 liveness probe. `ready` returns HTTP 503 until the database schema and core
@@ -68,12 +79,25 @@ delivery.
 
 ## Models
 
-AURA talks to Ollama only on its own machine, and refuses plain connections to
-other addresses. Inside a container that machine is the container, so Ollama on
-the host cannot be reached. To use a local model, run AURA directly
-([runtime.md](runtime.md)). In a container, connect a hosted model under
-Settings, Model, and provide `AURA_PROVIDER_MASTER_KEY_FILE` so its key can be
-stored.
+Compose points AURA at the Ollama on the host through
+`AURA_OLLAMA_URL=http://host.docker.internal:11434`. With Docker Desktop on
+Windows or macOS that works as it is. On Linux, Ollama listens on 127.0.0.1 only,
+which containers cannot reach: start it with `OLLAMA_HOST=0.0.0.0` and keep port
+11434 closed to other machines in the firewall, because Ollama has no sign-in.
+
+That one address is an exception made by whoever runs AURA. It cannot be set from
+the browser, and plain connections to any other address are still refused.
+
+For a hosted model, connect it under Settings and provide
+`AURA_PROVIDER_MASTER_KEY_FILE` so its key can be stored.
+
+## Scans and photos
+
+Tesseract is left out of the image. To include it, for English:
+
+```bash
+docker compose build --build-arg WITH_OCR=true
+```
 
 ## TLS and reverse proxy
 
@@ -120,6 +144,7 @@ archives on a temporary deployment before a production restore.
 ```bash
 docker compose logs -f aura
 docker compose restart aura
+docker compose exec aura python scripts/reset_password.py NAME
 docker compose down
 ```
 
@@ -134,7 +159,6 @@ a duplicate. Do not configure multiple workers or replicas.
 - Keep the default bind address localhost unless LAN exposure is deliberate.
 - Use HTTPS for public access and explicit CORS origins.
 - Do not mount the repository, host root, or arbitrary writable directories.
-- Anyone who can reach AURA can create an account. Accounts cannot see each
-  other, but put a proxy with its own sign-in in front if strangers can reach it.
+- Leave `AURA_REGISTRATION` at `first`, or set `closed`, if strangers can reach it.
 - Do not expose the data volume as HTTP files.
 - Review `/ready`, logs, backups, and firewall state after upgrades.

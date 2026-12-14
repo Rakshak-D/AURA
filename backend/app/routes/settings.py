@@ -7,14 +7,14 @@ from ..auth import get_current_user
 from ..database import get_db
 from ..models.pydantic_models import SettingsUpdate
 from ..models.sql_models import User
-from ..services import desktop
+from ..services import desktop, ocr
 from ..services.profile import settings_for
 
 router = APIRouter(tags=["settings"])
 
 
 def _view(user: User) -> dict[str, object]:
-    return {**settings_for(user), "username": user.name or "User", "desktop_available": desktop.available()}
+    return {**settings_for(user), "username": user.name or "User", "desktop_available": desktop.available(), "ocr_available": ocr.available()}
 
 
 @router.get("/settings")

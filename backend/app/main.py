@@ -16,6 +16,7 @@ from .auth import authenticate_websocket
 from .config import config
 from .database import SessionLocal, init_db
 from .agent.engine import recover_interrupted_runs
+from .exposure import KnownHostMiddleware, announce
 from .routes import (
     auth,
     chat,
@@ -57,6 +58,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     config.setup_logging()
     init_db()
     recover_interrupted_runs()
+    with SessionLocal() as db:
+        announce(db)
     if config.environment != "test" and config.reminder_scheduler_enabled:
         try:
             recover_stale_reminders()
@@ -76,7 +79,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await manager.shutdown()
 
 
-app = FastAPI(title="AURA API", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="AURA API", version="2.0.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 _HEADERS = {
@@ -139,6 +142,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Added last, so it looks at a request before anything else does.
+app.add_middleware(KnownHostMiddleware)
 
 for module in (
     auth, chat, tasks, day, reminders, documents, memories, ledger, search, export, settings, model_settings

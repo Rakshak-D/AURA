@@ -156,6 +156,7 @@ class SettingsUpdate(Body):
     desktop_notifications: bool | None = None
     ai_temperature: float | None = Field(default=None, ge=0, le=1.5)
     assistant_notes: str | None = Field(default=None, max_length=1200)
+    ask_first: bool | None = None
 
     @field_validator("timezone")
     @classmethod

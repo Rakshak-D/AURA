@@ -142,6 +142,7 @@ class Document(Base):
     content = Column(Text, nullable=False)
     file_type = Column(String(50), nullable=False)
     indexing_state = Column(String(20), nullable=False, default='pending')
+    # What the person should know about how it was read, such as pages that were pictures.
     indexing_error = Column(Text, nullable=True)
     # Existing vectors remain unidentified until explicitly re-indexed.
     embedding_model_id = Column(String(255), nullable=True)

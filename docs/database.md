@@ -22,8 +22,8 @@ its required constraints are missing.
 
 Authentication is now the ownership boundary. Routes use the authenticated
 user dependency rather than a development-user resolver. Legacy data remains
-owned by its existing user and can be claimed through the documented bootstrap
-flow without changing table ownership.
+owned by its existing user; [authentication.md](authentication.md) says how it is
+claimed.
 
 ## Timestamp policy
 
@@ -76,10 +76,22 @@ failure leaves the version unchanged and does not silently claim completion.
 Version 4 adds reminder attempt metadata and the processing-state constraint;
 5 and 6 add model connections and encrypted credentials.
 
-Version 7 adds events, conversations, memories, passages and the ledger. Before
-it runs, the database is copied to `aura.before-v7.db` beside it. Earlier chat
-messages are gathered into one conversation per person. Nothing is deleted. To go
-back, stop AURA and put the copy in place of `aura.db`.
+Version 7 adds events, conversations, memories, passages and the ledger. Earlier
+chat messages are gathered into one conversation per person.
+
+The live file is never migrated directly (`backend/app/upgrade.py`):
+
+1. The database is checked, and copied to `aura.before-vN.db`, which is kept.
+2. A second, temporary copy is upgraded.
+3. That copy is checked: SQLite's integrity and foreign key checks, every earlier
+   row still there, and titles, messages and document texts unchanged.
+4. Only then does it replace the contents of `aura.db`, in one transaction.
+
+If any step fails, AURA does not start, says why, and `aura.db` is as it was. A
+damaged database, or one from a newer version, is refused untouched. To go back
+after an upgrade, stop AURA and run
+`python scripts/backup.py restore data/aura.before-v7.db`; the data in use at that
+moment is kept too, as `aura.before-restore-<time>.db`.
 
 ## Test databases
 

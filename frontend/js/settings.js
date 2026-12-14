@@ -74,6 +74,8 @@ export function Settings({ section }) {
     <section id="settings-model"><h2>Model</h2><${ModelSettings} /></section>
     <section><h2>Aura</h2>
       <${Field} label="What should Aura keep in mind, always?"><${Notes} value=${settings.assistant_notes} /><//>
+      <${Switch} checked=${settings.ask_first} onChange=${(on) => saveSettings({ ask_first: on })}
+        hint="Otherwise Aura asks before deleting, and when it is unsure what you meant.">Ask me before every change<//>
       <${Field} label="Manner" hint="Steady is better for getting things done; loose is better for ideas.">
         <select value=${String(settings.ai_temperature)} onChange=${(e) => saveSettings({ ai_temperature: Number(e.target.value) })}>
           ${[...new Set([0.2, 0.4, 0.8, settings.ai_temperature])].map((v) => html`<option value=${String(v)}>${{ 0.2: "Steady", 0.4: "Balanced", 0.8: "Loose" }[v] ?? v}</option>`)}</select><//>
@@ -82,12 +84,12 @@ export function Settings({ section }) {
     <section><h2>Reminders</h2>
       <${Field} label="When you give a day but no time, remind at">${time("default_reminder_time")}<//>
       ${settings.desktop_available && html`<${Switch} checked=${settings.desktop_notifications} onChange=${(on) => saveSettings({ desktop_notifications: on })}
-        hint="As long as AURA itself is running.">Show reminders in Windows when this page is closed<//>`}
+        hint="As long as Aura itself is running.">Show reminders in Windows when this page is closed<//>`}
       ${permission === "default" && html`<button class="link" onClick=${async () => setPermission(await Notification.requestPermission())}>Let this browser show reminders when it is in the background</button>`}
-      ${permission === "denied" && html`<p class="aside">This browser is blocking notifications from AURA. Reminders still appear on this page.</p>`}</section>
+      ${permission === "denied" && html`<p class="aside">This browser is blocking notifications from Aura. Reminders still appear on this page.</p>`}</section>
     <section><h2>Appearance</h2><div class="themes" role="radiogroup" aria-label="Theme">
       ${[["graphite", "Graphite"], ["daybreak", "Daybreak"], ["system", "Follow the system"]].map(([id, label]) => html`<button role="radio" aria-checked=${settings.theme === id} onClick=${() => saveSettings({ theme: id })}>${label}</button>`)}</div></section>
     <section><h2>Account</h2><p class="aside">Signed in as ${user.identifier}</p>
-      <div class="stack"><button class="link" onClick=${download}>Download everything AURA holds about you</button><${Password} /><button class="link" onClick=${signOut}>Sign out</button></div></section>
+      <div class="stack"><button class="link" onClick=${download}>Download everything Aura holds about you</button><${Password} /><button class="link" onClick=${signOut}>Sign out</button></div></section>
   </div>`;
 }

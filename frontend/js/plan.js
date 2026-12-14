@@ -35,7 +35,7 @@ export function Capture({ autofocus }) {
   };
   return html`<form class="capture" onSubmit=${save}>
     <input ref=${input} id="capture" aria-label="Add something" maxlength="400" autocomplete="off" value=${text}
-      placeholder="Add anything, with a day or time if it has one" onInput=${(event) => setText(event.target.value)}
+      placeholder="Add a task, event or reminder" onInput=${(event) => setText(event.target.value)}
       onKeyDown=${(event) => { if (event.key === "Escape") { setText(""); setKind(null); } }} />
     ${seen?.kind && html`<div class="preview">
       <span class="kinds" role="radiogroup" aria-label="Kind">${Object.entries(KINDS).map(([id, name]) => html`
@@ -128,5 +128,5 @@ export function Plan() {
         <${Icon} name="right" size="14" />Finished, ${done.length}${done.length === 200 ? " most recent" : ""}</button></h2>
         ${finished && html`<ul>${done.map((task) => html`<${TaskRow} key=${task.id} task=${task} />`)}</ul>`}</section>`}`;
   };
-  return html`<div class="view plan"><h1>Plan</h1><${Capture} />${body()}</div>`;
+  return html`<div class="view plan"><h1>Tasks</h1><${Capture} />${body()}</div>`;
 }

@@ -31,13 +31,19 @@ Authentication responses are marked `Cache-Control: no-store`. CORS uses the
 explicit `ALLOWED_ORIGINS` configuration and does not enable wildcard origins
 with credentials.
 
+Requests addressed to an unknown host name get 421, so a web page elsewhere
+cannot point its own name at this computer and read AURA through the browser.
+Addresses, `localhost`, and the names in `ALLOWED_ORIGINS` and `ALLOWED_HOSTS` are
+known.
+
 ## Upload boundary
 
 Uploads require an allowlisted extension and compatible content type, reject
 path separators and oversized bodies, normalize names, and are parsed from an
 in-memory bounded byte buffer. A user filename is never used as a filesystem
 path, and the original file is not kept: only its text is. Documents and their
-passages are scoped to their owner.
+passages are scoped to their owner. Pictures go to Tesseract, a separate process,
+through a pipe with a time limit, and never touch the disk.
 
 ## Error and logging behavior
 

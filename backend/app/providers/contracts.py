@@ -366,6 +366,8 @@ class ChatOptions:
     max_tokens: int | None = None
     temperature: float | None = None
     json_mode: bool = False
+    # Narrows json_mode where the runtime can enforce a schema; others ignore it.
+    json_schema: Mapping[str, object] | None = None
     # Hints for local runtimes; adapters without an equivalent ignore them.
     context_window: int | None = None
     think: bool | None = None

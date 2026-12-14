@@ -24,7 +24,8 @@ from ..services import day as day_service
 from ..services import ledger, library, memory, undo
 from ..services import tasks as task_service
 from ..services.profile import clock_time, local_now, settings_for, zone_for
-from ..services.when import When, describe, end_of_day, parse_when
+from ..services.when import When, describe, end_of_day, ends_by, parse_shift, parse_when, shift_in
+from .policy import REPLACES_NOTES, is_secret
 
 READ_PART_CHARS = 6000
 
@@ -54,6 +55,8 @@ class ToolContext:
     # What the user just said, and what both have said lately.
     message: str = ""
     heard: str = ""
+    # Reasons to ask before acting, noted while working out what is meant.
+    doubts: list[str] = field(default_factory=list)
 
     @property
     def now(self) -> datetime:
@@ -79,6 +82,10 @@ class Tool:
     phase: str
     run: Callable[[ToolContext, Args], Awaitable[Outcome]]
     preview: Callable[[ToolContext, Args], str]
+    # The argument naming what the change is about.
+    subject: str = ""
+    # Turns "all of them" into one call for each.
+    expand: Callable[[ToolContext, Args], list[Args] | None] | None = None
 
     def definition(self) -> ToolDefinition:
         schema = self.args.model_json_schema()
@@ -101,9 +108,9 @@ class Tool:
 REGISTRY: dict[str, Tool] = {}
 
 
-def tool(name: str, description: str, args: type[Args], kind: str, phase: str, preview=None):
+def tool(name: str, description: str, args: type[Args], kind: str, phase: str, preview=None, *, subject: str = "", expand=None):
     def register(function):
-        REGISTRY[name] = Tool(name, description, args, kind, phase, function, preview or (lambda _c, _a: description))
+        REGISTRY[name] = Tool(name, description, args, kind, phase, function, preview or (lambda _c, _a: description), subject, expand)
         return function
 
     return register
@@ -158,17 +165,23 @@ def _said(ctx: ToolContext, value: datetime, *, has_time: bool = True) -> str:
     return describe(value, ctx.now, has_time=has_time)
 
 
+_IGNORED = frozenset("the a my on to work task for one ones thing event reminder please".split())
+
+
 def _tokens(value: str) -> set[str]:
-    return {word for word in re.findall(r"\w+", value.lower()) if word not in {"the", "a", "my", "on", "to", "work", "task", "for"}}
+    return {word for word in re.findall(r"\w+", value.lower()) if word not in _IGNORED}
 
 
-def _pick(rows: list, label: Callable[[object], str], reference: str, noun: str):
+def _pick(ctx: ToolContext, rows: list, label: Callable[[object], str], reference: str, noun: str):
     """Resolve a spoken reference to one row, or explain the ambiguity."""
     wanted = reference.strip().casefold()
-    if match := re.fullmatch(r"(?:task |event |reminder )?#?(\d+)", wanted):
+    if match := re.match(r"(?:(?:task|event|reminder) )?#(\d+)\b[\s:,.-]*|(?:(?:task|event|reminder) )?(\d+)$", wanted):
+        rest = wanted[match.end() :]
         for row in rows:
-            if row.id == int(match[1]):
+            # "#12 water the fern" must agree with itself.
+            if row.id == int(match[1] or match[2]) and (not rest or _tokens(rest) & _tokens(label(row))):
                 return row
+        wanted = rest or wanted
     exact = [row for row in rows if label(row).casefold() == wanted]
     if len(exact) == 1:
         return exact[0]
@@ -183,7 +196,10 @@ def _pick(rows: list, label: Callable[[object], str], reference: str, noun: str)
             scored.append((score, row))
     scored.sort(key=lambda item: item[0], reverse=True)
     if scored and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.2):
-        return scored[0][1]
+        row = scored[0][1]
+        if not words <= _tokens(label(row)):
+            ctx.doubts.append(f"This is the closest match for “{reference.strip()[:60]}”.")
+        return row
     if exact or scored:
         options = "; ".join(f"#{row.id} {label(row)}" for row in (exact or [row for _, row in scored[:5]]))
         raise ToolError(f"More than one {noun} matches '{reference}': {options}. Ask which one, or use its number.")
@@ -195,7 +211,7 @@ def _task(ctx: ToolContext, reference: str, *, include_done: bool = False) -> Ta
     rows = task_service.open_tasks(ctx.db, ctx.user.id)
     if include_done:
         rows += ctx.db.query(Task).filter_by(user_id=ctx.user.id, completed=True).order_by(Task.id.desc()).limit(50).all()
-    return _pick(rows, lambda row: row.title, reference, "task")
+    return _pick(ctx, rows, lambda row: row.title, reference, "task")
 
 
 def _task_line(ctx: ToolContext, task: Task) -> str:
@@ -298,7 +314,7 @@ class ReadDocument(Args):
 @tool("read_document", "Read a document from the start, to summarise or review it.", ReadDocument, "read", "searching")
 async def read_document(ctx: ToolContext, args: ReadDocument) -> Outcome:
     rows = ctx.db.query(Document).filter_by(user_id=ctx.user.id).order_by(Document.uploaded_at.desc()).all()
-    row = _pick(rows, lambda d: d.filename, args.document, "document")
+    row = _pick(ctx, rows, lambda d: d.filename, args.document, "document")
     part = args.part or 1
     total = max(1, -(-len(row.content) // READ_PART_CHARS))
     if part > total:
@@ -338,7 +354,12 @@ class AddTask(Args):
     notes: str | None = Field(default=None, max_length=2000)
 
 
-@tool("add_task", "Add something the user has to do.", AddTask, "write", "acting", lambda c, a: f"Add “{a.title}”" + (f", due {a.due}" if a.due else ""))
+def _preview_add_task(ctx: ToolContext, args: AddTask) -> str:
+    due = _when(ctx, args.due) if args.due else None
+    return f"Add “{args.title}”" + (f", due {_said(ctx, due.deadline(), has_time=due.has_time)}" if due else "")
+
+
+@tool("add_task", "Add something the user has to do.", AddTask, "write", "acting", _preview_add_task, subject="title")
 async def add_task(ctx: ToolContext, args: AddTask) -> Outcome:
     for existing in task_service.open_tasks(ctx.db, ctx.user.id):
         if existing.title.casefold() == args.title.casefold():
@@ -366,14 +387,36 @@ class UpdateTask(Args):
     notes: str | None = Field(default=None, max_length=2000, description="Replaces the notes.")
 
 
-@tool("update_task", "Change a task's name, deadline, length, priority or notes.", UpdateTask, "write", "acting", lambda c, a: f"Change “{a.task}”" + (f", due {a.due}" if a.due else ""))
+_CLEAR = ("clear", "remove", "no deadline")
+
+
+def _preview_update(ctx: ToolContext, args: UpdateTask) -> str:
+    row = _task(ctx, args.task)
+    changes = []
+    if args.title:
+        changes.append(f"call it “{args.title}”")
+    if args.due:
+        due = None if args.due.lower() in _CLEAR else _when(ctx, args.due)
+        changes.append(f"due {_said(ctx, due.deadline(), has_time=due.has_time)}" if due else "no deadline")
+    if args.minutes:
+        changes.append(day_service.spoken(args.minutes))
+    if args.priority:
+        changes.append(f"{args.priority} priority")
+    if args.notes:
+        changes.append("new notes")
+        if row.description and row.description.strip() not in args.notes:
+            ctx.doubts.append(REPLACES_NOTES)
+    return f"Change “{row.title}”: " + (", ".join(changes) or "nothing")
+
+
+@tool("update_task", "Change a task's name, deadline, length, priority or notes.", UpdateTask, "write", "acting", _preview_update, subject="task")
 async def update_task(ctx: ToolContext, args: UpdateTask) -> Outcome:
     row = _task(ctx, args.task)
     before = undo.snapshot(row, ["title", "description", "due_date", "due_all_day", "duration_minutes", "priority"])
     if args.title:
         row.title = args.title
     if args.due:
-        if args.due.lower() in ("clear", "remove", "no deadline"):
+        if args.due.lower() in _CLEAR:
             row.due_date, row.due_all_day = None, False
         else:
             due = _when(ctx, args.due)
@@ -395,7 +438,7 @@ class CompleteTask(Args):
     task: str = Field(description="The task's name or number.", max_length=200)
 
 
-@tool("complete_task", "Mark a task as done.", CompleteTask, "write", "acting", lambda c, a: f"Mark “{a.task}” done")
+@tool("complete_task", "Mark a task as done.", CompleteTask, "write", "acting", lambda c, a: f"Mark “{_task(c, a.task).title}” done", subject="task")
 async def complete_task(ctx: ToolContext, args: CompleteTask) -> Outcome:
     row = _task(ctx, args.task)
     before = undo.snapshot(row, ["completed", "completed_at"])
@@ -415,12 +458,25 @@ class PlanTask(Args):
     minutes: int | None = Field(default=None, ge=5, le=720, description="Only when the user says how long. Otherwise the length of the task is used.")
 
 
-@tool("plan_task", "Set aside time in the calendar to work on a task. Finds a free slot by itself.", PlanTask, "write", "acting", lambda c, a: f"Set aside time for “{a.task}”" + (f" {a.when}" if a.when else ""))
+def _preview_plan(ctx: ToolContext, args: PlanTask) -> str:
+    row = _task(ctx, args.task)
+    when = _when(ctx, args.when) if args.when else None
+    limit = ", before" if when and when.has_time and ends_by(ctx.message, when.at) else ","
+    return f"Set aside {day_service.spoken(args.minutes or row.duration_minutes)} for “{row.title}”" + (
+        f"{limit} {_said(ctx, when.at, has_time=when.has_time)}" if when else ""
+    )
+
+
+@tool("plan_task", "Set aside time in the calendar to work on a task. Finds a free slot by itself.", PlanTask, "write", "acting", _preview_plan, subject="task")
 async def plan_task(ctx: ToolContext, args: PlanTask) -> Outcome:
     row = _task(ctx, args.task)
     minutes = args.minutes or row.duration_minutes
     wanted = _when(ctx, args.when) if args.when else None
-    if wanted and wanted.has_time:
+    if wanted and wanted.has_time and ends_by(ctx.message, wanted.at):
+        start = day_service.find_slot(ctx.db, ctx.user, minutes, first=wanted.day, before=wanted.at, horizon=1)
+        if start is None:
+            raise ToolError(f"There is no free {day_service.spoken(minutes)} before {_said(ctx, wanted.at)}.")
+    elif wanted and wanted.has_time:
         start = wanted.at
         if start < ctx.now:
             raise ToolError(f"{_said(ctx, start)} has already passed.")
@@ -460,7 +516,12 @@ class AddEvent(Args):
     location: str | None = Field(default=None, max_length=200)
 
 
-@tool("add_event", "Put an appointment, meeting or class in the calendar.", AddEvent, "write", "acting", lambda c, a: f"Add “{a.title}”, {a.when}")
+def _preview_event(ctx: ToolContext, args: AddEvent) -> str:
+    when = _when(ctx, args.when)
+    return f"Add “{args.title}”, {f'{when.repeat}, from ' if when.repeat else ''}{_said(ctx, when.at, has_time=when.has_time)}"
+
+
+@tool("add_event", "Put an appointment, meeting or class in the calendar.", AddEvent, "write", "acting", _preview_event, subject="title")
 async def add_event(ctx: ToolContext, args: AddEvent) -> Outcome:
     when = _when(ctx, args.when)
     if not when.has_time:
@@ -497,25 +558,44 @@ def _upcoming_events(ctx: ToolContext) -> list[Event]:
 
 class MoveEvent(Args):
     event: str = Field(description="The event's name or number.", max_length=200)
-    when: str = Field(max_length=100, description="New start as the user said it: '5pm' keeps the day, 'thursday' keeps the time.")
+    when: str = Field(max_length=100, description="New start as the user said it: '5pm' keeps the day, 'thursday' keeps the time, 'an hour later' shifts it.")
     minutes: int | None = Field(default=None, ge=5, le=1440, description="New length, only if it changes.")
 
 
-@tool("move_event", "Move an event to another time.", MoveEvent, "write", "acting", lambda c, a: f"Move “{a.event}” to {a.when}")
+def _moved_start(ctx: ToolContext, row: Event, phrase: str) -> datetime:
+    """Where the event would go. What was not said (the day, or the time) stays as it is."""
+    current = row.start_at.astimezone(ctx.now.tzinfo)
+    shift = parse_shift(phrase, ctx.message)
+    if shift is None and not re.search(r"\d(?::\d|\s*[ap]\.?m)|o'?clock|\bnoon\b", ctx.message, re.I):
+        # "Back by an hour": models work out the new time themselves, and get it wrong.
+        shift = shift_in(ctx.message)
+    if shift:
+        # Days keep the clock time; hours are real hours, also across a clock change.
+        start = current + shift if shift % timedelta(days=1) == timedelta() else (row.start_at + shift).astimezone(ctx.now.tzinfo)
+    else:
+        when = _when(ctx, phrase)
+        start = when.at if when.has_time else when.at.replace(hour=current.hour, minute=current.minute)
+        if not when.has_day:
+            start = datetime.combine(current.date(), when.at.time(), tzinfo=ctx.now.tzinfo)
+    if start < ctx.now:
+        raise ToolError(f"{_said(ctx, start)} has already passed. Ask which day.")
+    return start
+
+
+def _preview_move(ctx: ToolContext, args: MoveEvent) -> str:
+    row = _pick(ctx, _upcoming_events(ctx), lambda e: e.title, args.event, "event")
+    return f"Move “{row.title}” from {_said(ctx, row.start_at)} to {_said(ctx, _moved_start(ctx, row, args.when))}"
+
+
+@tool("move_event", "Move an event to another time.", MoveEvent, "write", "acting", _preview_move, subject="event")
 async def move_event(ctx: ToolContext, args: MoveEvent) -> Outcome:
-    row = _pick(_upcoming_events(ctx), lambda e: e.title, args.event, "event")
-    when = _when(ctx, args.when)
+    row = _pick(ctx, _upcoming_events(ctx), lambda e: e.title, args.event, "event")
     before = undo.snapshot(row, ["start_at", "end_at"])
     length = timedelta(minutes=args.minutes) if args.minutes else row.end_at - row.start_at
-    # "Move it to Thursday" keeps the time of day.
-    current = row.start_at.astimezone(ctx.now.tzinfo)
     related = _nearby_reminders(ctx, row.start_at)
-    start = when.at if when.has_time else when.at.replace(hour=current.hour, minute=current.minute)
-    if not when.has_day:
-        # And "move it to 5pm" keeps the day.
-        start = datetime.combine(current.date(), when.at.time(), tzinfo=ctx.now.tzinfo)
-        if start < ctx.now:
-            raise ToolError(f"{_said(ctx, start)} has already passed. Ask which day.")
+    start = _moved_start(ctx, row, args.when)
+    if start == row.start_at and row.start_at + length == row.end_at:
+        return Outcome(f"{row.title} is already at {_said(ctx, row.start_at)}. Nothing was moved.", f"“{row.title}” was already {_said(ctx, row.start_at)}", changed=False)
     row.start_at = start.astimezone(timezone.utc)
     row.end_at = row.start_at + length
     ctx.db.flush()
@@ -529,15 +609,25 @@ class SetReminder(Args):
     when: str = Field(max_length=100, description="As the user said it: 'tomorrow 9am', 'in 20 minutes', 'every day at 8pm'.")
 
 
-@tool("set_reminder", "Remind the user of something at a time, once or repeatedly.", SetReminder, "write", "acting", lambda c, a: f"Remind you: {a.text}, {a.when}")
-async def set_reminder(ctx: ToolContext, args: SetReminder) -> Outcome:
-    when = _when(ctx, args.when)
+def _reminder_time(ctx: ToolContext, when: When) -> datetime:
     at = when.at
     if not when.has_time:
         usual = clock_time(settings_for(ctx.user)["default_reminder_time"], datetime.min.time().replace(hour=9))
         at = at.replace(hour=usual.hour, minute=usual.minute)
     if at <= ctx.now:
         raise ToolError(f"{_said(ctx, at)} has already passed. Ask for a later time.")
+    return at
+
+
+def _preview_reminder(ctx: ToolContext, args: SetReminder) -> str:
+    when = _when(ctx, args.when)
+    return f"Remind you {_said(ctx, _reminder_time(ctx, when))}{f', {when.repeat}' if when.repeat else ''}: {args.text}"
+
+
+@tool("set_reminder", "Remind the user of something at a time, once or repeatedly.", SetReminder, "write", "acting", _preview_reminder, subject="text")
+async def set_reminder(ctx: ToolContext, args: SetReminder) -> Outcome:
+    when = _when(ctx, args.when)
+    at = _reminder_time(ctx, when)
     text = args.text[0].upper() + args.text[1:]
     duplicate = ctx.db.query(Reminder).filter_by(user_id=ctx.user.id, message=text, reminder_time=at.astimezone(timezone.utc), status="pending").first()
     if duplicate:
@@ -556,7 +646,13 @@ class Remember(Args):
     fact: str = Field(min_length=3, max_length=400, description="One lasting fact, written in the third person, e.g. 'Prefers meetings after 11'.")
 
 
-@tool("save_memory", "Keep a lasting fact or preference about the user. Not for tasks, events or one-off details.", Remember, "write", "acting", lambda c, a: f"Remember: {a.fact}")
+def _preview_memory(_ctx: ToolContext, args: Remember) -> str:
+    if is_secret(args.fact):
+        raise ToolError("Passwords, PINs and card numbers are not kept in memory. Suggest a password manager.")
+    return f"Remember: {args.fact}"
+
+
+@tool("save_memory", "Keep a lasting fact or preference about the user. Not for tasks, events or one-off details.", Remember, "write", "acting", _preview_memory, subject="fact")
 async def remember(ctx: ToolContext, args: Remember) -> Outcome:
     existing = memory.similar(ctx.db, ctx.user.id, args.fact)
     if existing:
@@ -569,22 +665,57 @@ async def remember(ctx: ToolContext, args: Remember) -> Outcome:
 
 class Remove(Args):
     kind: Literal["task", "event", "weekly_event", "reminder", "memory"] = Field(description="What sort of thing.")
-    name: str = Field(description="Its name or number.", max_length=300)
+    name: str = Field(description="Its name or number, or 'all' for every one of that kind.", max_length=300)
+
+
+_KIND_WORDS = {
+    "task": {"task", "tasks", "todo", "todos", "list", "do"}, "reminder": {"reminder", "reminders"},
+    "event": {"event", "events", "calendar", "appointment", "appointments"}, "memory": {"memory", "memories"},
+}
+_ALL_WORDS = frozenset("all everything every each one ones of my the them these on in from to open entire whole clear delete remove".split())
+
+
+def whole_kind(phrase: str) -> str | None:
+    """The kind when a phrase means every one of it ("everything on my task list"), and nothing narrower."""
+    said = set(re.findall(r"[a-z]+", phrase.lower()))
+    kinds = [kind for kind, names in _KIND_WORDS.items() if said & names]
+    if len(kinds) != 1 or said - _ALL_WORDS - _KIND_WORDS[kinds[0]]:
+        return None
+    return kinds[0] if said & {"all", "everything", "every", "each", "entire", "whole", "list", "clear"} else None
+
+
+MOST_AT_ONCE = 30
+
+
+def _expand_remove(ctx: ToolContext, args: Remove) -> list[Remove] | None:
+    """"Delete all my tasks" becomes one request that names each task."""
+    if args.name.strip().lower() not in ("all", "everything", "every one", "all of them") and whole_kind(args.name) is None:
+        return None
+    rows = {
+        "task": lambda: task_service.open_tasks(ctx.db, ctx.user.id),
+        "event": lambda: [row for row in _upcoming_events(ctx) if row.end_at >= ctx.now],
+        "weekly_event": lambda: ctx.db.query(RoutineEvent).filter_by(user_id=ctx.user.id).all(),
+        "reminder": lambda: ctx.db.query(Reminder).filter_by(user_id=ctx.user.id, status="pending").all(),
+        "memory": lambda: memory.all_memories(ctx.db, ctx.user.id),
+    }[args.kind]()
+    if not rows:
+        raise ToolError(f"There is no {args.kind.replace('_', ' ')} to delete.")
+    return [Remove(kind=args.kind, name=f"#{row.id}") for row in rows[:MOST_AT_ONCE]]
 
 
 def _removable(ctx: ToolContext, args: Remove):
     if args.kind == "task":
         return "task", _task(ctx, args.name, include_done=True), lambda r: r.title
     if args.kind == "event":
-        return "event", _pick(_upcoming_events(ctx), lambda r: r.title, args.name, "event"), lambda r: r.title
+        return "event", _pick(ctx, _upcoming_events(ctx), lambda r: r.title, args.name, "event"), lambda r: r.title
     if args.kind == "weekly_event":
         rows = ctx.db.query(RoutineEvent).filter_by(user_id=ctx.user.id).all()
-        return "routine", _pick(rows, lambda r: r.title, args.name, "weekly event"), lambda r: r.title
+        return "routine", _pick(ctx, rows, lambda r: r.title, args.name, "weekly event"), lambda r: r.title
     if args.kind == "reminder":
         rows = ctx.db.query(Reminder).filter(Reminder.user_id == ctx.user.id, Reminder.status.in_(["pending", "failed"])).all()
-        return "reminder", _pick(rows, _reminder_label, args.name, "reminder"), _reminder_label
+        return "reminder", _pick(ctx, rows, _reminder_label, args.name, "reminder"), _reminder_label
     rows = memory.all_memories(ctx.db, ctx.user.id)
-    return "memory", _pick(rows, lambda r: r.content, args.name, "memory"), lambda r: r.content
+    return "memory", _pick(ctx, rows, lambda r: r.content, args.name, "memory"), lambda r: r.content
 
 
 def _preview_remove(ctx: ToolContext, args: Remove) -> str:
@@ -602,7 +733,7 @@ def _preview_remove(ctx: ToolContext, args: Remove) -> str:
     return f"{verb} “{label(row)}”{detail}"
 
 
-@tool("remove", "Delete a task, event or reminder, or forget a memory. The user is asked to approve.", Remove, "confirm", "acting", _preview_remove)
+@tool("remove", "Delete, cancel or get rid of a task, event or reminder, or forget a memory. The user is asked to approve.", Remove, "confirm", "acting", _preview_remove, subject="name", expand=_expand_remove)
 async def remove(ctx: ToolContext, args: Remove) -> Outcome:
     kind, row, label = _removable(ctx, args)
     name = label(row)
@@ -616,5 +747,7 @@ async def remove(ctx: ToolContext, args: Remove) -> Outcome:
     return Outcome(f"Deleted {kind} {name}.{related}", f"{'Forgot' if kind == 'memory' else 'Deleted'} “{name}”", inverse)
 
 
-def definitions() -> list[ToolDefinition]:
-    return [entry.definition() for entry in REGISTRY.values()]
+def definitions(*, documents: bool = True) -> list[ToolDefinition]:
+    """Every tool, without the document ones while there is nothing to search."""
+    hidden = () if documents else ("search_library", "read_document")
+    return [entry.definition() for entry in REGISTRY.values() if entry.name not in hidden]

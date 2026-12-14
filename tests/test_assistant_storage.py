@@ -1,14 +1,19 @@
 """Upgrading existing databases, the day's arithmetic, and the library."""
 
+import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 
 import pytest
 from sqlalchemy import create_engine, text
 
-from backend.app import database
+from backend.app import database, upgrade
+from backend.app.config import Settings
 from backend.app.models.sql_models import Base, Event, Reminder, RoutineEvent, Task, User
-from backend.app.services import day, library
+from backend.app.services import day, library, ocr
+
+from scripts.backup import restore_backup
 
 from assistant_support import configure_chat
 
@@ -20,8 +25,8 @@ NEW_COLUMNS = {
 }
 
 
-def test_version_6_upgrade_keeps_everything_and_leaves_a_backup(tmp_path, monkeypatch):
-    path = tmp_path / "aura.db"
+def _version_6(path):
+    """A database as version 6 left it, with one person and one message."""
     engine = create_engine(f"sqlite:///{path.as_posix()}")
     Base.metadata.create_all(engine)
     with engine.begin() as db:
@@ -43,6 +48,16 @@ def test_version_6_upgrade_keeps_everything_and_leaves_a_backup(tmp_path, monkey
             "INSERT INTO chat_history(user_id,role,content,meta_data,timestamp) "
             "VALUES (1,'user','what&#x27;s in the lighthouse','{}','2026-01-01 00:00:00')"
         ))
+        db.execute(text(
+            "INSERT INTO tasks(id,title,user_id,tags,completed,priority,category,duration_minutes,is_flexible,conflict_flag,created_at,updated_at) "
+            "VALUES (7,'Keep me',1,'[]',0,'medium','Personal',30,0,0,'2026-01-01','2026-01-01')"
+        ))
+    return engine
+
+
+def test_version_6_upgrade_keeps_everything_and_leaves_a_backup(tmp_path, monkeypatch):
+    path = tmp_path / "aura.db"
+    engine = _version_6(path)
     monkeypatch.setattr(database, "engine", engine)
     monkeypatch.setattr(database.config, "db_path", path)
     monkeypatch.setattr(database.config, "database_url", None)
@@ -54,8 +69,85 @@ def test_version_6_upgrade_keeps_everything_and_leaves_a_backup(tmp_path, monkey
             "SELECT h.content, c.title FROM chat_history h JOIN conversations c ON c.id = h.conversation_id"
         )).one()
         assert tuple(row) == ("what's in the lighthouse", "Earlier conversation")
+        assert db.execute(text("SELECT title FROM tasks WHERE id = 7")).scalar() == "Keep me"
     engine.dispose()
-    assert list(tmp_path.glob("aura.before-v7*"))
+    assert [upgrade.version_of(kept) for kept in tmp_path.glob("aura.before-v7*")] == [6]
+    assert not list(tmp_path.glob("*upgrading*"))
+
+
+def _contents(path):
+    with closing(sqlite3.connect(path)) as db:
+        return list(db.iterdump())
+
+
+def _stops(_engine):
+    raise RuntimeError("stopped half way")
+
+
+def _loses_a_task(engine):
+    database._build_schema(engine)
+    with engine.begin() as db:
+        db.execute(text("DELETE FROM tasks"))
+
+
+def _rewrites_a_task(engine):
+    database._build_schema(engine)
+    with engine.begin() as db:
+        db.execute(text("UPDATE tasks SET title = ''"))
+
+
+@pytest.mark.parametrize("migrate", [_stops, _loses_a_task, _rewrites_a_task])
+def test_a_failed_upgrade_leaves_the_data_exactly_as_it_was(tmp_path, migrate):
+    path = tmp_path / "aura.db"
+    _version_6(path).dispose()
+    before = _contents(path)
+    for _ in range(3):  # trying again neither harms the data nor piles up copies
+        with pytest.raises(upgrade.UpgradeError, match="left exactly as it was"):
+            upgrade.upgrade_file(path, 7, migrate)
+    assert _contents(path) == before
+    assert sorted(file.name for file in tmp_path.glob("*.db*")) == ["aura.before-v7.db", "aura.db"]
+    # Once the cause is gone the same data goes through.
+    upgrade.upgrade_file(path, 7, database._build_schema)
+    assert upgrade.version_of(path) == 7 and any("Keep me" in line for line in _contents(path))
+
+
+def test_an_interrupted_migration_rolls_back_by_itself(tmp_path, monkeypatch):
+    engine = _version_6(tmp_path / "aura.db")
+    with engine.begin() as db:
+        db.execute(text("UPDATE schema_version SET version = 1"))
+        db.execute(text("ALTER TABLE tasks DROP COLUMN recurring_end_date"))
+    before = _contents(tmp_path / "aura.db")
+    monkeypatch.setattr(database, "_migrate_assistant", _stops)
+    with pytest.raises(RuntimeError):
+        database._apply_schema_migrations(engine)
+    engine.dispose()
+    assert _contents(tmp_path / "aura.db") == before
+
+
+def test_newer_and_damaged_databases_are_refused_untouched(tmp_path):
+    newer = tmp_path / "newer.db"
+    with closing(sqlite3.connect(newer)) as db:
+        db.executescript("CREATE TABLE schema_version (version INTEGER); INSERT INTO schema_version VALUES (99);")
+    with pytest.raises(upgrade.UpgradeError, match="newer Aura"):
+        upgrade.upgrade_file(newer, 7, _stops)
+    damaged = tmp_path / "damaged.db"
+    _version_6(damaged).dispose()
+    raw = bytearray(damaged.read_bytes())
+    raw[8192:8192 + 4096 * 6] = b"\xff" * 4096 * 6
+    damaged.write_bytes(raw)
+    with pytest.raises(upgrade.UpgradeError):
+        upgrade.upgrade_file(damaged, 7, database._build_schema)
+    assert damaged.read_bytes() == bytes(raw)
+
+
+def test_the_kept_copy_can_be_put_back(tmp_path):
+    settings = Settings(_env_file=None, DATA_DIR=tmp_path)
+    _version_6(settings.db_path).dispose()
+    before = _contents(settings.db_path)
+    kept = upgrade.upgrade_file(settings.db_path, 7, database._build_schema)
+    restore_backup(settings, kept)
+    assert _contents(settings.db_path) == before
+    assert [upgrade.version_of(file) for file in tmp_path.glob("aura.before-restore-*")] == [7]
 
 
 # --- the day ----------------------------------------------------------------
@@ -138,6 +230,19 @@ def test_deleting_by_hand_can_be_undone_with_its_reminders(chat_api):
         assert (db.query(Task).one().title, db.query(Reminder).count()) == ("Pack", 1)
 
 
+def test_today_shows_what_is_coming_and_the_week_starts_now(chat_api):
+    client, headers, _, _ = chat_api
+    today = client.get("/api/day", headers=headers).json()["today"]
+    client.post("/api/routine", headers=headers, json={"title": "Standup", "start_time": "09:00", "minutes": 15, "days": [0, 1, 2, 3, 4, 5, 6]})
+    client.post("/api/tasks", headers=headers, json={"title": "Pack", "due": "tomorrow"})
+    night = (date.fromisoformat(today) + timedelta(days=2)).isoformat()
+    client.post("/api/events", headers=headers, json={"title": "Night train", "start": f"{night}T22:00:00", "minutes": 600})
+    shown = client.get("/api/day", headers=headers).json()
+    assert [item["title"] for item in shown["ahead"]] == ["Pack", "Night train"]
+    assert shown["week"][0]["date"] == today
+    assert client.get(f"/api/day?day={night}", headers=headers).json()["week"][0]["date"] == today
+
+
 # --- the library ------------------------------------------------------------
 
 
@@ -146,6 +251,37 @@ def test_unreadable_files_are_refused_rather_than_stored(chat_api):
     for name, body, kind in (("a.pdf", b"not a pdf", "application/pdf"), ("b.txt", b"   ", "text/plain"), ("c.docx", b"zip?", "application/octet-stream")):
         assert client.post("/api/documents", headers=headers, files={"file": (name, body, kind)}).status_code == 422
     assert client.get("/api/documents", headers=headers).json() == []
+
+
+def _blank_pdf(pages):
+    from pypdf import PdfWriter
+
+    writer, raw = PdfWriter(), BytesIO()
+    for _ in range(pages):
+        writer.add_blank_page(width=300, height=400)
+    writer.write(raw)
+    return raw.getvalue()
+
+
+def test_scans_are_read_page_by_page_and_say_what_was_missed(chat_api, monkeypatch):
+    client, headers, _, _ = chat_api
+    drawn = []
+    monkeypatch.setattr(ocr, "available", lambda: True)
+    # Page 2 gives nothing; pages are drawn for real and arrive in any order.
+    monkeypatch.setattr(ocr, "read_image", lambda raw: drawn.append(raw[:2]) or ("Annual inspection is included" if len(drawn) != 2 else ""))
+    added = client.post("/api/documents", headers=headers, files={"file": ("scan.pdf", _blank_pdf(3), "application/pdf")}).json()
+    assert drawn == [b"P5"] * 3
+    assert "read from pictures" in added["note"] and "had no text that could be read" in added["note"]
+    found = client.get("/api/search?q=annual inspection", headers=headers).json()["documents"]
+    assert found and found[0]["locator"].startswith("page ")
+
+
+def test_without_ocr_a_scan_is_refused_with_what_to_do(chat_api, monkeypatch):
+    client, headers, _, _ = chat_api
+    monkeypatch.setattr(ocr, "available", lambda: False)
+    for name, body, kind in (("scan.pdf", _blank_pdf(1), "application/pdf"), ("photo.jpg", b"x", "image/jpeg")):
+        refused = client.post("/api/documents", headers=headers, files={"file": (name, body, kind)})
+        assert refused.status_code == 422 and "install Tesseract" in refused.json()["detail"]
 
 
 def test_word_headings_become_locators(chat_api):

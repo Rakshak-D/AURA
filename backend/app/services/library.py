@@ -18,6 +18,7 @@ from .. import database
 from ..models.sql_models import Document, DocumentChunk
 from ..providers.contracts import ModelRole
 from ..providers.errors import ProviderError
+from . import ocr
 
 logger = logging.getLogger(__name__)
 CHUNK_CHARS = 900
@@ -44,19 +45,40 @@ class UnreadableDocument(ValueError):
     """The file could not be turned into text; the message is safe to show."""
 
 
-def extract_text(raw: bytes, suffix: str) -> str:
-    """Return document text, or raise with a reason. Never stores an error as content."""
+INSTALL_OCR = "To read pictures of text, install Tesseract, which is free, and start Aura again."
+
+
+def extract_text(raw: bytes, suffix: str) -> tuple[str, str | None]:
+    """The document's text and anything the person should know about it, or raise with a reason."""
+    note = None
     if suffix in (".txt", ".md"):
         content = _decode(raw)
     elif suffix == ".pdf":
-        content = _pdf_text(raw)
+        content, note = _pdf_text(raw)
     elif suffix == ".docx":
         content = _docx_text(raw)
+    elif suffix in ocr.IMAGE_TYPES:
+        content, note = _image_text(raw), _FROM_PICTURE
     else:
         raise UnreadableDocument("That file type is not supported.")
     content = content.replace("\x00", "").replace("\r\n", "\n").strip()
     if not content:
         raise UnreadableDocument("This file has no text in it.")
+    return content, note
+
+
+_FROM_PICTURE = "Read from a picture, so some words may be wrong."
+
+
+def _image_text(raw: bytes) -> str:
+    if not ocr.available():
+        raise UnreadableDocument(f"This is a picture. {INSTALL_OCR}")
+    try:
+        content = ocr.read_image(raw)
+    except ocr.OcrFailed:
+        raise UnreadableDocument("This picture could not be read. It may be damaged.") from None
+    if not content:
+        raise UnreadableDocument("No text was found in this picture.")
     return content
 
 
@@ -69,7 +91,18 @@ def _decode(raw: bytes) -> str:
         return raw.decode("latin-1")
 
 
-def _pdf_text(raw: bytes) -> str:
+def _numbers(pages: list[int]) -> str:
+    """Page numbers as people write them: 2, 4-6."""
+    runs: list[list[int]] = []
+    for page in pages:
+        if runs and page == runs[-1][-1] + 1:
+            runs[-1].append(page)
+        else:
+            runs.append([page])
+    return ", ".join(str(run[0]) if len(run) == 1 else f"{run[0]}-{run[-1]}" for run in runs)
+
+
+def _pdf_text(raw: bytes) -> tuple[str, str | None]:
     from pypdf import PdfReader
 
     try:
@@ -81,9 +114,28 @@ def _pdf_text(raw: bytes) -> str:
         raise
     except Exception as exc:  # malformed PDFs raise from many layers of the parser
         raise UnreadableDocument("This PDF could not be read. It may be damaged.") from exc
+    blank = [number for number, body in pages if not body]
+    note = None
+    if blank and ocr.available():
+        try:
+            found = ocr.read_pdf_pages(raw, blank[: ocr.MOST_PAGES])
+        except Exception:  # PDFium can refuse a file that pypdf could open
+            logger.warning("Scanned pages could not be drawn")
+            found = {}
+        read = [number for number in blank if found.get(number)]
+        pages = [(number, body or found.get(number, "")) for number, body in pages]
+        blank = [number for number in blank if number not in read]
+        if read:
+            which = "This" if len(read) == len(pages) else f"Page{'s' if len(read) > 1 else ''} {_numbers(read)}"
+            note = f"{which} {'was' if len(read) in (1, len(pages)) else 'were'} read from pictures, so some words may be wrong."
     if not any(body for _, body in pages):
-        raise UnreadableDocument("This PDF has no text in it. It is probably a scan.")
-    return "\n\n".join(f"--- Page {number} ---\n{body}" for number, body in pages if body)
+        raise UnreadableDocument(
+            "No text was found in this PDF." if ocr.available() else f"This PDF is a scan, so it has no text in it. {INSTALL_OCR}"
+        )
+    if blank:
+        missed = f"Page{'s' if len(blank) > 1 else ''} {_numbers(blank)} had no text that could be read."
+        note = f"{note} {missed}" if note else missed if ocr.available() else f"{missed} {INSTALL_OCR}"
+    return "\n\n".join(f"--- Page {number} ---\n{body}" for number, body in pages if body), note
 
 
 def _docx_text(raw: bytes) -> str:

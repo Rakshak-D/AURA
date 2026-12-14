@@ -21,6 +21,7 @@ from ..auth import (
 )
 from ..config import config
 from ..database import get_db, utc_now
+from ..exposure import code_matches, is_this_computer, registration
 from ..models.sql_models import User
 from ..utils.security import limiter
 
@@ -30,6 +31,10 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 class Credentials(BaseModel):
     identifier: str = Field(min_length=3, max_length=255)
     password: str = Field(min_length=8, max_length=512)
+
+
+class Registration(Credentials):
+    setup_code: str | None = Field(default=None, max_length=40)
 
 
 class BootstrapRequest(Credentials):
@@ -86,23 +91,37 @@ def _safe_user(user: User) -> UserResponse:
     )
 
 
+@router.get("/registration")
+def registration_state(request: Request, db: Session = Depends(get_db)):
+    """What the sign-in page should offer this visitor."""
+    return registration(db, request.client.host if request.client else None)
+
+
 @router.post(
     "/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED
 )
 @limiter.limit("5/minute")
-def register(request: Request, credentials: Credentials, db: Session = Depends(get_db)):
+def register(request: Request, credentials: Registration, db: Session = Depends(get_db)):
+    caller = request.client.host if request.client else None
+    door = registration(db, caller)
+    if not door["open"]:
+        raise HTTPException(status_code=403, detail="This Aura already belongs to somebody. New accounts are turned off.")
+    if door["needs_code"] and not code_matches(credentials.setup_code):
+        raise HTTPException(status_code=403, detail="That setup code is not right. It is in the output of Aura itself, where it was started.")
     identifier = _normalize(credentials.identifier)
     if db.query(User).filter(User.login_identifier == identifier).first() is not None:
         raise HTTPException(
             status_code=409, detail="Registration could not be completed"
         )
-    user = User(
-        name=identifier.split("@", 1)[0][:100],
-        login_identifier=identifier,
-        password_hash=hash_password(credentials.password),
-        is_active=True,
-        created_at=utc_now(),
-    )
+    # The first account takes over what earlier versions saved before there were accounts,
+    # unless all that is known about it is that it could reach an open AURA.
+    owner = door["first"] and (door["needs_code"] or is_this_computer(caller))
+    unclaimed = db.query(User).filter(User.login_identifier.is_(None)).limit(2).all() if owner else []
+    user = unclaimed[0] if len(unclaimed) == 1 else User(created_at=utc_now())
+    user.name = credentials.identifier.strip().split("@", 1)[0][:100]
+    user.login_identifier = identifier
+    user.password_hash = hash_password(credentials.password)
+    user.is_active = True
     db.add(user)
     try:
         db.commit()

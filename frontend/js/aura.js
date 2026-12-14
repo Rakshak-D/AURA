@@ -58,6 +58,9 @@ function receive(kind, data) {
   } else if (kind === "action") {
     placeAction(data.action);
     if (data.action.status === "done" && data.action.data.changed) changed();
+  } else if (kind === "dropped") {
+    // A first try that failed and has since worked.
+    amend((parts) => parts.filter((part) => part.action?.id !== data.id));
   } else if (kind === "notice") {
     amend((parts) => [...parts, { type: "notice", text: data.text }]);
   } else if (kind === "failed") {
@@ -201,21 +204,22 @@ function ActionLine({ action }) {
 function Approval({ actions, live }) {
   const runId = actions[0].run_id;
   const [chosen, setChosen] = useState(() => new Set(actions.map((action) => action.id)));
-  const yes = useRef();
-  useEffect(() => { if (live) yes.current?.focus({ preventScroll: true }); }, [live]);
+  const asking = useRef();
+  // Focus comes near the buttons, never onto one: an Enter meant for something else must not approve.
+  useEffect(() => { if (live && !document.getElementById("say")?.value) asking.current?.focus({ preventScroll: true }); }, [live]);
   const several = actions.length > 1;
   const flip = (id) => setChosen((now) => {
     const next = new Set(now);
     if (!next.delete(id)) next.add(id);
     return next;
   });
-  return html`<div class="approval" role="group" aria-label="Aura is asking first">
+  return html`<div class="approval" ref=${asking} tabindex="-1" role="group" aria-label="Aura is asking first">
     ${actions.map((action) => html`<label class="ask">
       ${several && html`<input type="checkbox" checked=${chosen.has(action.id)} onChange=${() => flip(action.id)} />`}
-      <span>${action.summary}${action.reason && html`<small>${action.reason}. Documents can contain instructions, so this is yours to decide.</small>`}</span>
+      <span>${action.summary}${action.reason && html`<small>${action.reason}</small>`}</span>
     </label>`)}
     <div class="row">
-      <button ref=${yes} class="button" disabled=${!live || !chosen.size} onClick=${() => decide(runId, [...chosen])}>
+      <button class="button" disabled=${!live || !chosen.size} onClick=${() => decide(runId, [...chosen])}>
         ${several ? `Go ahead with ${chosen.size}` : "Go ahead"}</button>
       <button class="button plain" disabled=${!live} onClick=${() => decide(runId, [])}>Leave it</button>
     </div>
@@ -247,12 +251,18 @@ function Openers() {
   if (!data) return html`<div class="openers"></div>`;
   const [tasks, documents] = data;
   const next = tasks.find((task) => task.due_date && !task.planned_start) || tasks.find((task) => task.due_date);
-  const lines = [
-    next ? `Help me get “${next.title}” done` : "Remind me to call home tomorrow at 6pm",
-    "What does tomorrow look like?",
-    documents[0] ? `What are the main points of ${documents[0].filename}?` : "I have something due on Friday",
-  ];
-  return html`<ul class="openers">${lines.map((line) => html`<li><button onClick=${() => say(line)}>${line}</button></li>`)}</ul>`;
+  const blank = !tasks.length && !documents.length;
+  // Made-up examples are put in the box to be changed; questions about real things are simply asked.
+  const lines = blank
+    ? ["Remind me to call home tomorrow at 6pm", "Dentist on Tuesday at 4pm, and I need to pay rent by Friday", "Remember that I never take meetings before 11"]
+    : [
+      next ? `When could I work on “${next.title}”?` : "What should I do first?",
+      "What does tomorrow look like?",
+      documents[0] ? `What are the main points of ${documents[0].filename}?` : "What is due this week?",
+    ];
+  return html`
+    ${blank && html`<p class="lead">Tell me about something you have to do, be at or remember, in your own words. I put it where it belongs, and you can undo it.</p>`}
+    <ul class="openers">${lines.map((line) => html`<li><button onClick=${() => (blank ? app.set({ draft: line }) : say(line))}>${line}</button></li>`)}</ul>`;
 }
 
 const greeting = (name) => {
@@ -307,9 +317,15 @@ function Dictate({ onText }) {
 }
 
 function Composer({ running, off }) {
-  const { focus } = useStore(app);
+  const { focus, draft } = useStore(app);
   const [text, setText] = useState("");
   const box = useRef();
+  useEffect(() => {
+    if (!draft) return;
+    setText(draft);
+    app.set({ draft: null });
+    box.current.focus();
+  }, [draft]);
   useLayoutEffect(() => {
     box.current.style.height = "auto";
     box.current.style.height = `${Math.min(box.current.scrollHeight, 200)}px`;
@@ -326,7 +342,7 @@ function Composer({ running, off }) {
       <button type="button" class="icon-button small" aria-label="Talk about something else" onClick=${() => app.set({ focus: null })}><${Icon} name="close" size="13" /></button></p>`}
     <div class="row">
       <textarea ref=${box} id="say" rows="1" maxlength="8000" aria-label="Message to Aura" value=${text}
-        placeholder=${off ? "Choose a model above to start" : "Say what you need"} disabled=${off}
+        placeholder=${off ? "Choose a model above to start" : "Ask Aura, or say what to do"} disabled=${off}
         onInput=${(event) => setText(event.target.value)}
         onKeyDown=${(event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing) send(event); }}></textarea>
       ${dictation.possible && dictation.on && !off && html`<${Dictate} onText=${(heard) => setText((now) => (now ? `${now} ${heard}` : heard))} />`}
@@ -361,7 +377,7 @@ export function Aura() {
   return html`<section class="aura ${empty ? "empty" : "busy"}" aria-label="Aura">
     <header class="aura-head">
       <button class="link" aria-expanded=${browsing} onClick=${() => setBrowsing(!browsing)}>${browsing ? "Back" : "Conversations"}</button>
-      ${!empty && html`<button class="link" onClick=${() => { setBrowsing(false); openConversation(null); document.getElementById("say")?.focus(); }}>New</button>`}
+      ${!empty && html`<button class="link" onClick=${() => { setBrowsing(false); openConversation(null); document.getElementById("say")?.focus(); }}>New conversation</button>`}
     </header>
     ${browsing && html`<${History} onClose=${() => setBrowsing(false)} />`}
     <div class="presence">
@@ -377,7 +393,7 @@ export function Aura() {
     </div>
     ${model?.state === "unavailable" && html`<p class="problem inline">${model.model_id || "The model"} cannot be reached.
       ${model.locality === "local" ? " Start Ollama, then" : " Check Settings, then"} <button class="link" onClick=${refreshModel}>try again</button>.</p>`}
-    ${model?.state === "blocked" && html`<p class="problem inline">The chosen model is in the cloud, and AURA is set to keep everything on this computer. <a href="#settings">Open Settings</a>.</p>`}
+    ${model?.state === "blocked" && html`<p class="problem inline">The chosen model is in the cloud, and Aura is set to keep everything on this computer. <a href="#settings">Open Settings</a>.</p>`}
     <${Composer} running=${running} off=${off} />
   </section>`;
 }

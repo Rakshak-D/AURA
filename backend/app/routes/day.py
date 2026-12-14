@@ -42,6 +42,7 @@ def read_day(day: date | None = None, db: Session = Depends(get_db), user: User 
         if current >= now.date()
         else [],
         "week": day_service.week_load(db, user, current),
+        "ahead": day_service.coming_up(db, user, current) if current == now.date() else [],
         "notices": day_service.notices(db, user) if current == now.date() else [],
     }
 
