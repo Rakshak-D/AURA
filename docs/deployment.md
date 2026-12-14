@@ -7,13 +7,11 @@ Uvicorn workers or replicas are not a supported deployment model.
 ## Prerequisites
 
 - Docker Engine with Compose v2.
-- Resources appropriate for the selected feature set. The core API is
-  CPU-only; local LLM and embeddings require substantially more memory.
 - A strong secret generated outside the repository, for example
   `openssl rand -hex 32`.
 
-The base image contains only core API dependencies. It does not contain a GGUF
-model, CUDA, SentenceTransformers, ChromaDB, OCR binaries, or test tools.
+The image contains AURA only. Models run elsewhere; see
+below.
 
 ## Base deployment
 
@@ -46,15 +44,25 @@ curl http://127.0.0.1:8000/health
 curl http://127.0.0.1:8000/ready
 ```
 
+The first account needs the setup code from the log, because inside a container
+every visitor looks like another device:
+
+```bash
+docker compose logs aura | grep "setup code"
+```
+
+After that nobody else can register; `AURA_REGISTRATION=open` changes it. See
+[authentication.md](authentication.md).
+
 Compose publishes only `127.0.0.1:8000` by default. For LAN access, set
 `AURA_BIND_ADDRESS` explicitly and use an explicit `ALLOWED_ORIGINS` list. Do
 not bind the service publicly without HTTPS, firewall rules, and a strong
-secret.
+secret. AURA refuses requests sent to a name it does not know: addresses,
+`localhost` and the names in `ALLOWED_ORIGINS` work, others go in `ALLOWED_HOSTS`.
 
 The container runs one Uvicorn worker with reload disabled. `health` is a
 liveness probe. `ready` returns HTTP 503 until the database schema and core
-writable directories are available. Missing optional AI/RAG artifacts are
-reported in the response but do not make the core service unready.
+writable directories are available.
 
 ## Persistence
 
@@ -62,37 +70,34 @@ Named volumes preserve state across container replacement:
 
 | Volume | Contents |
 | --- | --- |
-| `aura_data` | SQLite database, uploads, Chroma data, and application logs |
-| `aura_models` | Explicitly provisioned local model/embedding artifacts |
+| `aura_data` | SQLite database and application logs |
 | `caddy_data` / `caddy_config` | TLS profile state only |
 
-The SQLite database is `/var/lib/aura/data/aura.db`; documents are under
-`/var/lib/aura/data/uploads`; Chroma, when enabled, is under
-`/var/lib/aura/data/chroma_db`. This does not provide multi-host coordination
-or exactly-once reminder delivery.
+The SQLite database is `/var/lib/aura/data/aura.db` and includes the text of
+documents. This does not provide multi-host coordination or exactly-once reminder
+delivery.
 
-## Optional AI and RAG
+## Models
 
-AI is intentionally not downloaded or enabled by container startup. The
-Dockerfile has optional targets that reuse the same application image:
+Compose points AURA at the Ollama on the host through
+`AURA_OLLAMA_URL=http://host.docker.internal:11434`. With Docker Desktop on
+Windows or macOS that works as it is. On Linux, Ollama listens on 127.0.0.1 only,
+which containers cannot reach: start it with `OLLAMA_HOST=0.0.0.0` and keep port
+11434 closed to other machines in the firewall, because Ollama has no sign-in.
+
+That one address is an exception made by whoever runs AURA. It cannot be set from
+the browser, and plain connections to any other address are still refused.
+
+For a hosted model, connect it under Settings and provide
+`AURA_PROVIDER_MASTER_KEY_FILE` so its key can be stored.
+
+## Scans and photos
+
+Tesseract is left out of the image. To include it, for English:
 
 ```bash
-docker build --target ai -t aura:ai .
-docker build --target full -t aura:ai-rag .
+docker compose build --build-arg WITH_OCR=true
 ```
-
-Provision artifacts explicitly with the existing downloader; never put models
-or credentials in the image:
-
-```bash
-python backend/download_models.py --status
-python backend/download_models.py
-python backend/download_models.py --embedding
-python backend/download_models.py --verify
-```
-
-An absent model leaves the API available and is visible in `/ready` and startup
-logs. The embedding runtime is similarly optional.
 
 ## TLS and reverse proxy
 
@@ -131,15 +136,15 @@ docker compose run --rm --no-deps --entrypoint python \
 docker compose up -d aura
 ```
 
-The archive contains SQLite, uploads, and Chroma data if present. It excludes
-models, `.env` files, and secrets. Verify archives on a temporary deployment
-before a production restore, and keep an independent copy of model files.
+The archive contains the database. It excludes `.env` files and secrets. Verify
+archives on a temporary deployment before a production restore.
 
 ## Operations and limits
 
 ```bash
 docker compose logs -f aura
 docker compose restart aura
+docker compose exec aura python scripts/reset_password.py NAME
 docker compose down
 ```
 
@@ -148,17 +153,12 @@ scheduler and WebSocket manager are process-local. Reminder delivery is
 at-least-once, and a crash between delivery and the database update can cause
 a duplicate. Do not configure multiple workers or replicas.
 
-The core service needs normal Python/SQLite resources. Local GGUF inference and
-SentenceTransformers have model-specific CPU/RAM requirements; measure the
-selected artifacts on the target host rather than assuming a fixed minimum.
-RAG additionally requires optional document/vector dependencies and persistent
-Chroma storage.
-
 ## Security checklist
 
 - Keep `AUTH_SECRET_KEY` outside source control and rotate it if exposed.
 - Keep the default bind address localhost unless LAN exposure is deliberate.
 - Use HTTPS for public access and explicit CORS origins.
 - Do not mount the repository, host root, or arbitrary writable directories.
-- Do not expose SQLite, uploads, Chroma, or model volumes as HTTP files.
+- Leave `AURA_REGISTRATION` at `first`, or set `closed`, if strangers can reach it.
+- Do not expose the data volume as HTTP files.
 - Review `/ready`, logs, backups, and firewall state after upgrades.

@@ -1,3 +1,4 @@
+import html
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -8,6 +9,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.types import DateTime, TypeDecorator
 
 from .config import config
+from .upgrade import upgrade_file
 
 Base = declarative_base()
 logger = logging.getLogger(__name__)
@@ -53,13 +55,13 @@ def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record):
     if engine.url.get_backend_name() == "sqlite":
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        # Readers never block the reminder poller or a streaming reply's writes.
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
         cursor.close()
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-REQUIRED_SCHEMA_VERSION = 6
-
-_chroma_client = None
-_collection = None
+REQUIRED_SCHEMA_VERSION = 7
 
 
 class DatabaseIntegrityError(RuntimeError):
@@ -80,61 +82,27 @@ def session_scope(session_factory=SessionLocal) -> Iterator:
         db.close()
 
 
-def get_chroma_collection():
-    """Initialize Chroma only when a RAG/search feature explicitly needs it."""
-    global _chroma_client, _collection
-    if _collection is not None:
-        return _collection
-    try:
-        import chromadb
-    except ImportError as exc:
-        raise RuntimeError(
-            "ChromaDB is not installed. Install the optional RAG dependencies to use document search."
-        ) from exc
-    try:
-        _chroma_client = chromadb.PersistentClient(path=str(config.chroma_path))
-        _collection = _chroma_client.get_or_create_collection(name="documents")
-        return _collection
-    except Exception as exc:
-        logger.exception("ChromaDB initialization failed")
-        raise RuntimeError("ChromaDB could not be initialized; check the vector-store configuration.") from exc
+def init_db() -> None:
+    """Create a new database, or bring an existing one up to date."""
+    # Imported here to ensure the models are registered with Base.metadata.
+    from .models import sql_models as _sql_models  # noqa: F401
+
+    if not config.database_url:
+        upgrade_file(config.db_path, REQUIRED_SCHEMA_VERSION, _build_schema)
+    _build_schema(engine)
 
 
-def reset_chroma_for_tests() -> None:
-    global _chroma_client, _collection
-    _chroma_client = None
-    _collection = None
+def _build_schema(target_engine) -> None:
+    """Everything the current version expects, on a new database or an older one."""
+    from .models.sql_models import User
 
-def init_db():
-    """Initialize database with tables and default data"""
-    # Import models here to ensure they are registered with Base.metadata
-    from .models import sql_models as _sql_models
-    User = _sql_models.User
-    
-    Base.metadata.create_all(engine)
-    
-    # Create default user if not exists
-    db = SessionLocal()
-    try:
-        if not db.query(User).first():
-            user = User(
-                name="User", 
-                preferences='{}',
-                settings={
-                    'theme': 'light',
-                    'notifications_enabled': True,
-                    'default_reminder_time': '09:00'
-                }
-            )
-            db.add(user)
-            db.commit()
-            logger.info("Default user created")
-    except Exception:
-        logger.exception("Error creating default user")
-        db.rollback()
-    finally:
-        db.close()
-    _apply_schema_migrations()
+    Base.metadata.create_all(target_engine)
+    with session_scope(sessionmaker(bind=target_engine, autoflush=False)) as db:
+        if db.query(User.id).first() is None:
+            # Holds data from versions without accounts until somebody claims it.
+            db.add(User(name="User", preferences="{}", settings={}))
+    _apply_schema_migrations(target_engine)
+
 
 def get_db():
     """Dependency for getting database session"""
@@ -166,6 +134,9 @@ def _apply_schema_migrations(target_engine=None) -> None:
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
         connection.commit()
         transaction = connection.begin()
+        # Python's sqlite3 opens a transaction for data changes only. Without this,
+        # every CREATE, ALTER and DROP below would commit by itself.
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
         try:
             connection.execute(text("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)"))
             if connection.execute(text("SELECT COUNT(*) FROM schema_version")).scalar() == 0:
@@ -180,12 +151,14 @@ def _apply_schema_migrations(target_engine=None) -> None:
             existing_missing = schema_status(target_engine)["missing"]
             if version == 0 and all(item in {"table:schema_version", "schema_version"} for item in existing_missing):
                 _migrate_provider_storage(connection)
+                _migrate_assistant(connection)
                 connection.execute(text("UPDATE schema_version SET version = :version"), {"version": REQUIRED_SCHEMA_VERSION})
                 transaction.commit()
                 return
 
-            if version == 5:
+            if version in (5, 6):
                 _migrate_provider_storage(connection)
+                _migrate_assistant(connection)
             else:
                 first_user = connection.execute(text("SELECT id FROM users ORDER BY id LIMIT 1")).scalar()
                 if first_user is None:
@@ -197,6 +170,7 @@ def _apply_schema_migrations(target_engine=None) -> None:
                 _create_integrity_indexes(connection)
                 _migrate_user_authentication(connection)
                 _migrate_provider_storage(connection)
+                _migrate_assistant(connection)
             connection.execute(text("UPDATE schema_version SET version = :version"), {"version": REQUIRED_SCHEMA_VERSION})
             transaction.commit()
         except Exception:
@@ -265,13 +239,13 @@ def _rebuild_tasks(connection, first_user: int) -> None:
             COALESCE({col('is_flexible', '0')}, 0), COALESCE({col('conflict_flag', '0')}, 0), COALESCE({col('tags', "'[]'")}, '[]'),
             CASE WHEN {col('recurring', 'NULL')} IN ('daily','weekly','monthly') THEN {col('recurring', 'NULL')} ELSE NULL END,
             {col('recurring_end_date', 'NULL')},
-            CASE WHEN p.id IS NOT NULL AND p.user_id = COALESCE(t.user_id, :first_user) THEN t.parent_task_id ELSE NULL END,
+            CASE WHEN p.id IS NOT NULL AND {"p.user_id" if "user_id" in columns else ":first_user"} = COALESCE({col('user_id', 'NULL')}, :first_user) THEN {col('parent_task_id', 'NULL')} ELSE NULL END,
             COALESCE(u.id, :first_user), COALESCE({col('created_at', 'CURRENT_TIMESTAMP')}, CURRENT_TIMESTAMP),
             COALESCE({col('updated_at', col('created_at', 'CURRENT_TIMESTAMP'))}, CURRENT_TIMESTAMP),
             CASE WHEN COALESCE(t.completed, 0) <> 0 THEN COALESCE({col('completed_at', 'NULL')}, {col('updated_at', col('created_at', 'CURRENT_TIMESTAMP'))}, CURRENT_TIMESTAMP) ELSE NULL END
         FROM tasks_legacy t
-        LEFT JOIN users u ON u.id = t.user_id
-        LEFT JOIN tasks_legacy p ON p.id = t.parent_task_id"""), {"first_user": first_user})
+        LEFT JOIN users u ON u.id = {col('user_id', 'NULL')}
+        LEFT JOIN tasks_legacy p ON p.id = {col('parent_task_id', 'NULL')}"""), {"first_user": first_user})
     connection.execute(text("DROP TABLE tasks_legacy"))
 
 
@@ -334,7 +308,7 @@ def _rebuild_reminders(connection, first_user: int) -> None:
             COALESCE({col('updated_at', col('created_at', 'CURRENT_TIMESTAMP'))}, CURRENT_TIMESTAMP)
         FROM reminders_legacy r
         LEFT JOIN tasks t ON t.id = r.task_id
-        LEFT JOIN users u ON u.id = r.user_id"""), {"first_user": first_user})
+        LEFT JOIN users u ON u.id = {col('user_id', 'NULL')}"""), {"first_user": first_user})
     connection.execute(text("DROP TABLE reminders_legacy"))
 
 
@@ -377,7 +351,7 @@ def _rebuild_documents(connection, first_user: int) -> None:
             CASE WHEN {col('indexing_state', "'pending'")} IN ('pending','indexed','failed') THEN {col('indexing_state', "'pending'")} ELSE 'pending' END,
             {col('indexing_error', 'NULL')}, COALESCE({col('uploaded_at', 'CURRENT_TIMESTAMP')}, CURRENT_TIMESTAMP),
             COALESCE({col('updated_at', col('uploaded_at', 'CURRENT_TIMESTAMP'))}, CURRENT_TIMESTAMP)
-        FROM documents_legacy d LEFT JOIN users u ON u.id = d.user_id"""), {"first_user": first_user})
+        FROM documents_legacy d LEFT JOIN users u ON u.id = {col('user_id', 'NULL')}"""), {"first_user": first_user})
     connection.execute(text("DROP TABLE documents_legacy"))
 
 
@@ -467,6 +441,85 @@ def _migrate_provider_storage(connection) -> None:
     )
 
 
+_ASSISTANT_COLUMNS = (
+    ("tasks", "due_all_day", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("tasks", "planned_start", "DATETIME"),
+    ("reminders", "message", "VARCHAR(300)"),
+    ("reminders", "recurrence", "VARCHAR(20)"),
+    ("reminders", "acknowledged_at", "DATETIME"),
+    ("chat_history", "conversation_id", "INTEGER"),
+)
+_ASSISTANT_TABLES = (
+    "conversations", "agent_runs", "agent_actions", "memories", "events", "document_chunks",
+)
+
+
+def _migrate_assistant(connection) -> None:
+    """Schema 7: conversations, agent ledger, memory, events and local search.
+
+    Additive only. Earlier single-thread chat history is kept and gathered into
+    one conversation per user; documents are re-chunked lazily from stored text.
+    """
+    from sqlalchemy import text
+
+    from .models import sql_models as m
+
+    for model in (m.Conversation, m.AgentRun, m.AgentAction, m.Memory, m.Event, m.DocumentChunk):
+        model.__table__.create(connection, checkfirst=True)
+    ensure_search_index(connection)
+    tables = {row[0] for row in connection.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))}
+    for table, column, ddl in _ASSISTANT_COLUMNS:
+        if table in tables and column not in _table_columns(connection, table):
+            connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    if "chat_history" in tables:
+        # Earlier versions stored what people typed HTML-escaped. Runs once: only
+        # rows not yet in a conversation are from those versions.
+        escaped = connection.execute(
+            text("SELECT id, content FROM chat_history "
+                 "WHERE conversation_id IS NULL AND role = 'user' AND content LIKE '%&%;%'")
+        ).all()
+        for row_id, content in escaped:
+            connection.execute(
+                text("UPDATE chat_history SET content = :c WHERE id = :i"), {"c": html.unescape(content), "i": row_id}
+            )
+        owners = connection.execute(
+            text("SELECT user_id, MIN(timestamp), MAX(timestamp) FROM chat_history "
+                 "WHERE conversation_id IS NULL GROUP BY user_id")
+        ).all()
+        for user_id, first, last in owners:
+            connection.execute(
+                text("INSERT INTO conversations (user_id, title, created_at, updated_at) "
+                     "VALUES (:u, 'Earlier conversation', :a, :b)"),
+                {"u": user_id, "a": first, "b": last},
+            )
+            conversation_id = connection.execute(text("SELECT last_insert_rowid()")).scalar()
+            connection.execute(
+                text("UPDATE chat_history SET conversation_id = :c WHERE user_id = :u AND conversation_id IS NULL"),
+                {"c": conversation_id, "u": user_id},
+            )
+
+
+def ensure_search_index(connection) -> None:
+    """Create the full-text index over passages and the triggers that maintain it."""
+    for sql in (
+        "CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_fts USING fts5("
+        "text, content='document_chunks', content_rowid='id', tokenize='porter unicode61')",
+        "CREATE TRIGGER IF NOT EXISTS document_chunks_ai AFTER INSERT ON document_chunks BEGIN "
+        "INSERT INTO document_chunks_fts(rowid, text) VALUES (new.id, new.text); END",
+        "CREATE TRIGGER IF NOT EXISTS document_chunks_ad AFTER DELETE ON document_chunks BEGIN "
+        "INSERT INTO document_chunks_fts(document_chunks_fts, rowid, text) VALUES ('delete', old.id, old.text); END",
+    ):
+        connection.exec_driver_sql(sql)
+
+
+@event.listens_for(Base.metadata, "after_create")
+def _create_search_index(_target, connection, **_kwargs):
+    from sqlalchemy import inspect
+
+    if connection.dialect.name == "sqlite" and inspect(connection).has_table("document_chunks"):
+        ensure_search_index(connection)
+
+
 def schema_status(target_engine=None) -> dict:
     """Validate the actual active SQLite schema, not only ORM declarations."""
     target_engine = target_engine or engine
@@ -490,6 +543,7 @@ def schema_status(target_engine=None) -> dict:
         "model_role_selections",
         "provider_capability_cache",
         "user_model_preferences",
+        *_ASSISTANT_TABLES,
     }
     missing.extend(f"table:{table}" for table in sorted(required_tables - tables))
     version = None
@@ -509,6 +563,9 @@ def schema_status(target_engine=None) -> dict:
     for table, column in (("tasks", "user_id"), ("reminders", "user_id"), ("documents", "user_id")):
         if column not in columns(table) or columns(table)[column]["nullable"] is not False:
             missing.append(f"{table}:{column}_not_null")
+    for table, column, _ddl in _ASSISTANT_COLUMNS:
+        if column not in columns(table):
+            missing.append(f"{table}:{column}")
     if "embedding_model_id" not in columns("documents"):
         missing.append("documents:embedding_model_id")
     with target_engine.connect() as connection:

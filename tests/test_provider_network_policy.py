@@ -331,6 +331,27 @@ def test_exact_connection_scoped_lan_grant_allows_one_validated_private_address(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("provider", "url", "answers", "allowed"),
+    [
+        (ProviderId.OLLAMA, "http://host.docker.internal:11434", ("192.168.65.254", "fdc4:f303:9324::254"), True),
+        (ProviderId.OLLAMA, "http://host.docker.internal:11434", ("169.254.169.254",), False),
+        (ProviderId.OLLAMA, "http://host.docker.internal:11434", ("203.0.113.9",), False),
+        (ProviderId.OLLAMA, "http://host.docker.internal:22", ("192.168.65.254",), False),
+        (ProviderId.OLLAMA, "http://router.internal:11434", ("192.168.65.254",), False),
+        (ProviderId.OPENAI_COMPATIBLE, "http://host.docker.internal:11434", ("192.168.65.254",), False),
+    ],
+)
+def test_only_the_operators_ollama_is_reachable_beyond_loopback(provider, url, answers, allowed) -> None:
+    rules = EndpointPolicy(FakeResolver(answers), ollama_endpoint="http://host.docker.internal:11434")
+    asked = ProviderConnectionContext(user_id=1, connection_id="c", provider_id=provider, config_revision=1, base_url=url)
+    if allowed:
+        assert str(asyncio.run(rules.resolve_and_pin(f"{url}/api/tags", asked)).numeric_ip) == answers[0]
+    else:
+        with pytest.raises(ProviderError):
+            asyncio.run(rules.resolve_and_pin(f"{url}/api/tags", asked))
+
+
 def test_lan_grant_cannot_be_reused_by_a_different_user() -> None:
     grant = LocalNetworkGrant(
         user_id=19,

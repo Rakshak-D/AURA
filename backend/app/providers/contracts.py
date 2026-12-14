@@ -261,9 +261,12 @@ class ToolDefinition:
 
     name: str
     input_schema: Mapping[str, object] = field(repr=False)
+    description: str = ""
 
     def __post_init__(self) -> None:
         name = _validate_tool_name(self.name)
+        if not isinstance(self.description, str) or len(self.description) > 2000:
+            raise ValueError("tool description must be bounded text")
         schema = _copy_json_object(self.input_schema, "tool input schema")
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "input_schema", schema)
@@ -363,8 +366,16 @@ class ChatOptions:
     max_tokens: int | None = None
     temperature: float | None = None
     json_mode: bool = False
+    # Narrows json_mode where the runtime can enforce a schema; others ignore it.
+    json_schema: Mapping[str, object] | None = None
+    # Hints for local runtimes; adapters without an equivalent ignore them.
+    context_window: int | None = None
+    think: bool | None = None
+    keep_alive: str | None = None
 
     def __post_init__(self) -> None:
+        if self.context_window is not None and self.context_window <= 0:
+            raise ValueError("context_window must be positive when provided")
         if self.max_tokens is not None and self.max_tokens <= 0:
             raise ValueError("max_tokens must be positive when provided")
         if self.temperature is not None and self.temperature < 0:

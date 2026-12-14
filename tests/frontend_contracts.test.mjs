@@ -1,54 +1,42 @@
+// Runs the interface's own modules in Node: answers become text, sessions renew once.
+
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import vm from "node:vm";
+import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
 
-const source = fs.readFileSync("frontend/js/main.js", "utf8");
-const storage = new Map([["aura_access_token", "test-token"]]);
-const context = {
-    AbortController,
-    Headers,
-    clearTimeout,
-    console,
-    document: { addEventListener() {}, getElementById() { return null; } },
-    fetch: async () => ({
-        ok: true,
-        status: 200,
-        headers: { get: () => "text/plain" },
-        text: async () => "not json",
-    }),
-    sessionStorage: {
-        getItem: (key) => storage.get(key) ?? null,
-        removeItem: (key) => storage.delete(key),
-        setItem: (key, value) => storage.set(key, value),
-    },
-    AuraNotifications: { stop() {}, start() {} },
-    setTimeout,
-    showAuthPanel() {},
-};
-vm.createContext(context);
-vm.runInContext(source, context);
-
-await assert.rejects(
-    context.apiJson("/non-json-success"),
-    /Invalid JSON response/,
-    "successful non-JSON responses must be contract failures",
-);
-
-context.fetch = async () => ({
-    ok: true,
-    status: 200,
-    headers: { get: () => "application/json" },
-    json: async () => { throw new Error("malformed"); },
+const root = pathToFileURL(`${process.cwd()}/frontend/`);
+registerHooks({
+  resolve: (name, context, next) => name.startsWith("/static/") ? { url: new URL(name.slice(8), root).href, format: "module", shortCircuit: true } : next(name, context),
+  load: (url, context, next) => url.startsWith(root.href) ? { format: "module", source: readFileSync(new URL(url)), shortCircuit: true } : next(url, context),
 });
-await assert.rejects(context.apiJson("/malformed-json"), /Invalid JSON response/);
 
-context.fetch = async () => ({
-    ok: false,
-    status: 401,
-    headers: { get: () => "application/json" },
-    json: async () => ({ detail: "unauthorized" }),
+const { blocks } = await import(new URL("js/prose.js", root));
+const api = await import(new URL("js/api.js", root));
+const reply = (status, body) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+test("prose keeps markup as text and numbers lists", () => {
+  assert.deepEqual(blocks("# Title\n<b>x</b>\n\n- one\n- two"), [
+    { kind: "h", text: "Title" }, { kind: "p", lines: ["<b>x</b>"] }, { kind: "ul", items: ["one", "two"], start: 1 },
+  ]);
 });
-await assert.rejects(context.apiJson("/unauthorized"), /unauthorized/);
-assert.equal(storage.has("aura_access_token"), false, "401 must clear authentication state");
 
-console.log("frontend API contract checks passed");
+test("an expired session renews once for many requests, then each is retried", async () => {
+  let renewals = 0;
+  let valid = false;
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/auth/refresh")) { renewals++; valid = true; return reply(200, { access_token: "t" }); }
+    return valid ? reply(200, { ok: true }) : reply(401, { detail: "expired" });
+  };
+  await Promise.all([api.get("/tasks"), api.get("/day"), api.get("/settings")]);
+  assert.equal(renewals, 1);
+});
+
+test("a session that cannot be renewed signs the person out", async () => {
+  let out = 0;
+  api.whenSignedOut(() => out++);
+  globalThis.fetch = async () => reply(401, { detail: "expired" });
+  await assert.rejects(api.get("/tasks"));
+  assert.ok(out >= 1);
+});

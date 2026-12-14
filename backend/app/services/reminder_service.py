@@ -9,8 +9,11 @@ from sqlalchemy import or_, update
 from .. import database
 from ..config import config
 from ..database import session_scope, utc_now
-from ..models.sql_models import Reminder, Task
+from ..models.sql_models import Reminder, Task, User
 from ..websocket_manager import manager
+from . import desktop
+from .profile import settings_for, zone_for
+from .when import next_occurrence
 
 logger = logging.getLogger(__name__)
 scheduler = None
@@ -127,23 +130,34 @@ def deliver_reminder(reminder_id: int, *, session_factory=None) -> bool:
             return False
         user_id = reminder.user_id
         task = db.query(Task).filter(Task.id == reminder.task_id, Task.user_id == user_id).first()
-        if task is None:
+        title = reminder.message or (task.title if task else None)
+        if title is None:
             _mark_failed(reminder_id, user_id, "associated task was not found", session_factory=session_factory)
             return False
+        payload = {
+            "kind": "reminder",
+            "reminder_id": reminder.id,
+            "task_id": task.id if task else None,
+            "task": title,
+            "due_at": reminder.reminder_time.isoformat(),
+        }
         message = json.dumps({
             "protocol_version": 1,
             "type": "notification",
             "event_id": f"reminder:{reminder.id}",
             "created_at": utc_now().isoformat(),
-            "data": {
-                "kind": "reminder",
-                "reminder_id": reminder.id,
-                "task_id": task.id,
-                "task": task.title,
-            },
+            "data": payload,
         })
+        recurrence, due_at = reminder.recurrence, reminder.reminder_time
+        owner = db.get(User, user_id)
+        zone = zone_for(owner)
+        wants_desktop = bool(settings_for(owner)["desktop_notifications"])
 
-    if not manager.broadcast_sync(message, user_id):
+    delivered = manager.broadcast_sync(message, user_id)
+    if not delivered and not manager.active_connections.get(user_id) and wants_desktop:
+        # Nobody has AURA open, so let the computer itself say it.
+        delivered = desktop.notify("Aura", title)
+    if not delivered:
         _mark_failed(reminder_id, user_id, "no active notification connection", session_factory=session_factory)
         return False
 
@@ -159,9 +173,22 @@ def deliver_reminder(reminder_id: int, *, session_factory=None) -> bool:
             .values(status="sent", next_attempt_at=None, last_error=None, updated_at=now)
         )
         sent = result.rowcount == 1
+        if sent and recurrence:
+            following = next_occurrence(due_at, recurrence, zone)
+            while following <= now:
+                following = next_occurrence(following, recurrence, zone)
+            current = db.get(Reminder, reminder_id)
+            db.add(Reminder(
+                user_id=user_id, task_id=current.task_id, message=current.message, recurrence=recurrence,
+                reminder_time=following, timezone=current.timezone,
+            ))
     if sent:
         logger.info("Reminder sent id=%s user_id=%s", reminder_id, user_id)
     return sent
+
+
+def _reachable(user_id: int) -> bool:
+    return bool(manager.active_connections.get(user_id)) or desktop.available()
 
 
 def process_due_reminders(*, session_factory=None, now: datetime | None = None) -> int:
@@ -171,26 +198,22 @@ def process_due_reminders(*, session_factory=None, now: datetime | None = None) 
     last_scheduler_tick = now
     recover_stale_reminders(session_factory=session_factory, now=now)
     with session_factory() as db:
-        ids = [row[0] for row in db.query(Reminder.id).filter(
+        ids = [tuple(row) for row in db.query(Reminder.id, Reminder.user_id).filter(
             Reminder.status.in_(["pending", "failed"]),
             Reminder.reminder_time <= now,
             Reminder.attempt_count < config.reminder_max_attempts,
             or_(Reminder.next_attempt_at.is_(None), Reminder.next_attempt_at <= now),
         ).order_by(Reminder.reminder_time).limit(100).all()]
     processed = 0
-    for reminder_id in ids:
+    for reminder_id, user_id in ids:
+        if not _reachable(user_id):
+            # Keep it pending: it is delivered when the person comes back,
+            # instead of burning its attempts on an empty room.
+            continue
         if claim_due_reminder(reminder_id, session_factory=session_factory, now=now):
             deliver_reminder(reminder_id, session_factory=session_factory)
             processed += 1
     return processed
-
-
-def schedule_reminder(task_id: int, user_id: int, reminder_time: datetime):
-    """Compatibility hook: durable reminders are discovered by the poller."""
-    try:
-        start_scheduler()
-    except RuntimeError:
-        logger.warning("Reminder poller unavailable; reminder remains durable in SQLite")
 
 
 def start_scheduler():
@@ -206,6 +229,8 @@ def start_scheduler():
         coalesce=True,
         max_instances=1,
     )
+    # It would otherwise report every poll, forever.
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)
     active_scheduler.start()
     logger.info("Reminder scheduler started interval_seconds=%s", config.reminder_poll_interval_seconds)
 

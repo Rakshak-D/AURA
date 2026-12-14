@@ -372,6 +372,11 @@ class EndpointPolicy:
     LocalNetworkGrant is the internal contract for a trusted connection-scoped
     authorization source. A1-D does not connect this contract to persistence or
     Settings, so the default grant set is empty and LAN access fails closed.
+
+    ``ollama_endpoint`` is the one address outside loopback that whoever runs
+    AURA can allow, through AURA_OLLAMA_URL; a container needs it to reach the
+    Ollama on its host. It applies to Ollama connections with exactly that host
+    and port, and never to public, link-local or metadata addresses.
     """
 
     def __init__(
@@ -380,8 +385,10 @@ class EndpointPolicy:
         *,
         local_network_grants: Sequence[LocalNetworkGrant] = (),
         resolution_timeout: float = 5.0,
+        ollama_endpoint: str | None = None,
     ) -> None:
         self._resolver = SystemResolver() if resolver is None else resolver
+        self._ollama = _parse_endpoint(ollama_endpoint, allow_query=False) if ollama_endpoint else None
         self._lan_grants = tuple(local_network_grants)
         self._resolution_timeout = _validated_resolution_timeout(resolution_timeout)
 
@@ -527,8 +534,18 @@ class EndpointPolicy:
     def _has_lan_host_grant(
         self, context: ProviderConnectionContext, host: str, port: int
     ) -> bool:
-        return any(
+        return self._is_operators_ollama(context, host, port) or any(
             grant.matches_connection(context, host, port) for grant in self._lan_grants
+        )
+
+    def _is_operators_ollama(
+        self, context: ProviderConnectionContext, host: str, port: int
+    ) -> bool:
+        return (
+            self._ollama is not None
+            and context.provider_id == ProviderId.OLLAMA
+            and host == self._ollama.host
+            and port == self._ollama.port
         )
 
     def _all_lan_answers_authorized(
@@ -539,6 +556,8 @@ class EndpointPolicy:
     ) -> bool:
         if not addresses:
             return False
+        if self._is_operators_ollama(context, endpoint.host, endpoint.port):
+            return all(_is_private_lan_unicast(address) for address in addresses)
         matching_grants = {
             grant.address
             for grant in self._lan_grants

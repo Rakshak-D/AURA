@@ -33,7 +33,7 @@ def upload_text(base_url: str, token: str) -> dict:
         "Content-Type: text/plain\r\n\r\n"
     ).encode() + content + f"\r\n--{boundary}--\r\n".encode()
     request_object = urllib.request.Request(
-        f"{base_url.rstrip('/')}/api/upload",
+        f"{base_url.rstrip('/')}/api/documents",
         data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": f"Bearer {token}"},
         method="POST",
@@ -42,13 +42,14 @@ def upload_text(base_url: str, token: str) -> dict:
         with urllib.request.urlopen(request_object, timeout=10) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"POST /api/upload returned HTTP {exc.code}") from exc
+        raise RuntimeError(f"POST /api/documents returned HTTP {exc.code}") from exc
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--token-file")
+    parser.add_argument("--setup-code", help="from the output of AURA; needed for the first account of a container")
     args = parser.parse_args()
 
     ready = request(args.base_url, "/ready")
@@ -61,7 +62,7 @@ def main() -> int:
     else:
         identifier = f"ci-{uuid.uuid4().hex[:12]}@example.test"
         password = "deployment-smoke-password"
-        request(args.base_url, "/api/auth/register", "POST", {"identifier": identifier, "password": password})
+        request(args.base_url, "/api/auth/register", "POST", {"identifier": identifier, "password": password, "setup_code": args.setup_code})
         token = request(args.base_url, "/api/auth/login", "POST", {"identifier": identifier, "password": password})["access_token"]
         if args.token_file:
             with open(args.token_file, "w", encoding="utf-8") as output:
@@ -72,9 +73,8 @@ def main() -> int:
     tasks = request(args.base_url, "/api/tasks", token=token)
     if not any(task.get("title") == "deployment smoke task" for task in tasks):
         raise RuntimeError("persistent smoke task was not returned")
-    documents = request(args.base_url, "/api/upload/files", token=token)
-    files = documents.get("data", {}).get("files", [])
-    if not any(document.get("filename") == "deployment-backup.txt" for document in files):
+    documents = request(args.base_url, "/api/documents", token=token)
+    if not any(document.get("filename") == "deployment-backup.txt" for document in documents):
         raise RuntimeError("persistent smoke document was not returned")
     print("deployment smoke passed")
     return 0

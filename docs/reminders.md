@@ -26,17 +26,16 @@ retryable failed rows, and atomically updates one row to `processing`. The
 conditional database update means concurrent workers cannot claim the same
 row. Every worker uses its own SQLAlchemy session.
 
-The current policy is B: an authenticated user must have an active WebSocket
-connection for dispatch to be accepted. Delivery is considered successful only
-after the WebSocket send coroutine completes successfully; merely having a
-connection is not sufficient. The wait is bounded by
-`REMINDER_DELIVERY_TIMEOUT_SECONDS`. No connection, send failure, coroutine
-failure, or timeout leaves the reminder retryable; after the attempt limit it
-remains `failed`. Notifications contain `reminder_id` and `task_id`, providing
-a stable identity for client-side deduplication. Delivery is acknowledged
-only after the WebSocket send operation completes successfully. Delivery is
-at-least-once: a
-crash after dispatch but before persisting `sent` can produce a duplicate.
+A reminder goes to every open page of its owner and, on Windows when AURA runs on
+this computer only, to the system's notifications. If neither can be reached the
+reminder stays pending without using up an attempt, and arrives when a page is
+next opened. A page shows it until someone settles it.
+
+Delivery counts only after the send completes, bounded by
+`REMINDER_DELIVERY_TIMEOUT_SECONDS`. Failures are retried up to the attempt
+limit. A crash between sending and recording can produce a duplicate.
+
+A repeating reminder creates its next occurrence when one is delivered.
 
 Cancellation is an atomic conditional transition. Only `pending` and `failed`
 reminders can become `cancelled`; `processing` reminders return a conflict and
@@ -52,8 +51,7 @@ user's intended display/local-time context; the scheduler compares only UTC
 instants. Naive timestamps and invalid zone names are rejected. Python
 `zoneinfo` handles DST conversion at the API boundary.
 
-Chat-created reminders use the same typed action and durable database path as
-direct API reminders. Scheduler registration is not part of the commit and
+Reminders made in conversation use the same durable path as any other. Scheduler registration is not part of the commit and
 cannot make a persisted reminder disappear.
 
 ## Lifecycle and diagnostics

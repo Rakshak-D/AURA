@@ -1,183 +1,116 @@
 # AURA
 
-AURA (Augmented Understanding And Response Agent) is a self-hosted personal
-productivity assistant. It combines authenticated task and reminder management,
-calendar scheduling, document search, local AI capabilities, and browser
-notifications in one FastAPI application.
+**Retired · v1.0.0-archive**. The final offline-first implementation is on
+`feat/quiet-signal`. The earlier shell is preserved on `archive/a2-shell`.
+Use the tag for recovery. This snapshot receives no security updates.
+Provider availability, model quality, OCR and notifications depend on your
+local environment. The release includes no model weights or user data.
 
-Repository: <https://github.com/Rakshak-D/AURA>
+For recovery, clone the tag, install the dependencies below and restore your
+private data directory (including the signing key and uploads) before launch.
+Keep the server stopped during restoration. Reconnect credentials held in
+the operating system key store if you move to another account.
 
-## Current capabilities
+A private assistant for your days. AURA keeps your calendar, tasks, reminders,
+documents and a plain list of what it knows about you, and gives you one place
+to talk about all of it. It runs on your own computer, with a language model on
+that same computer, and stores everything in one SQLite file.
 
-- Local username/password authentication with short-lived bearer tokens.
-- User-owned tasks, routines, reminders, calendar scheduling, search, settings,
-  and logical data export.
-- Persistent reminder delivery through the database-backed scheduler and
-  authenticated WebSocket notifications.
-- Document upload and user-scoped RAG when the optional RAG dependencies and
-  provisioned embedding/Chroma runtime are available.
-- Optional local GGUF inference through llama.cpp. The core API does not load or
-  download a model during import or startup.
-- Browser-only voice input through the Web Speech API. AURA does not provide a
-  backend speech-to-text service.
-- A vanilla JavaScript frontend with safe text rendering and a centralized
-  authenticated API client.
+![A day in AURA](docs/images/day.png)
 
-Chat currently returns a completed response. The repository does not claim
-server-side chat streaming or exactly-once reminder delivery.
+## Start it
 
-## Architecture
+On Windows, double-click `start.cmd`. The first run prepares everything, then
+AURA opens at <http://127.0.0.1:8000>. Anywhere else:
 
-The application is intentionally a single-host, single-process deployment:
+```bash
+python -m venv .venv && source .venv/bin/activate   # Python 3.11 or newer
+pip install -r requirements.txt
+python backend/run_backend.py --open
+```
+
+Create an account; it exists only on this computer. To talk with Aura you also
+need a model. Install [Ollama](https://ollama.com/download), pull one that can
+use tools, and AURA finds it by itself:
+
+```bash
+ollama pull qwen3:4b            # talks and acts; about 2.5 GB
+ollama pull nomic-embed-text    # optional: search documents by meaning
+```
+
+A hosted model works too: Settings, then Model, then connect an OpenAI-compatible
+service. While "Keep everything on this computer" is on, AURA refuses to contact
+one. Everything except conversation works with no model at all.
+
+## What it does
+
+- **Today.** Your hours as a ruler, with deadlines, reminders and time set aside
+  for work, and what is coming up after it. It points out clashes and things
+  that are late, and offers a fix.
+- **Tasks.** Write "dentist Tuesday 4pm", "pay rent on the 1st" or "swim every
+  Tuesday 7am"; what will be saved is shown as you type.
+- **Documents.** Add PDF, Word, Markdown or text. Aura answers from them and
+  links to the exact passage. Scans and photos work too if
+  [Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html) is
+  installed; AURA finds it by itself.
+- **Memory.** Every lasting fact Aura keeps about you, in words you can change or
+  delete. There is no hidden profile.
+- **Activity.** Everything Aura changed, with undo.
+- **Aura.** Ask, plan, write, several things in one message if you like. It sees
+  the day, task or document you have open.
+
+Aura does what you plainly asked for at once, and you can undo it. It asks first
+before deleting, when it is unsure which thing you meant, when you only asked a
+question, and before any change suggested after it has read a document. Settings
+can make it ask before every change. Reminders reach you in the page and, on Windows, as a system
+notification while AURA is running, even with the page closed.
+
+`Ctrl K` searches everything. Enter sends, Shift+Enter starts a new line.
+
+## Your data
+
+Everything is in `data/` (or `DATA_DIR`). Upgrading from an older version
+works on a copy, checks it, and only then puts it in place; the old database is
+kept beside it as `aura.before-v7.db`. If anything goes wrong, nothing changes.
+
+```bash
+python scripts/backup.py backup my-backup.tar.gz
+python scripts/backup.py restore my-backup.tar.gz   # with AURA stopped
+python scripts/reset_password.py                    # if you forgot your password
+```
+
+Settings also offers everything AURA holds about you as JSON. Keys for hosted
+models are encrypted; on Windows the encryption key is in Credential Manager.
+
+## How it is built
 
 ```text
-Browser HTML/CSS/JavaScript
-        | HTTP + authenticated WebSocket
-        v
-FastAPI/Uvicorn application
-  |-- SQLAlchemy -> SQLite (source of truth)
-  |-- APScheduler -> persistent reminder polling
-  |-- optional llama.cpp -> local GGUF model
-  |-- optional SentenceTransformers/Chroma -> user-scoped RAG
-  `-- authenticated WebSocket manager -> browser notifications
+frontend/   Native ES modules and one stylesheet. No build step, no CDN.
+backend/app/
+  agent/      The assistant: its prompt, its 14 tools, and the loop that runs them
+  services/   Days, tasks, time phrases, library, memory, ledger, reminders
+  providers/  Ollama and OpenAI-compatible models, keys, network policy
+  routes/     The HTTP API
 ```
 
-SQLite, the scheduler, and WebSocket connection state are process-local. Run
-one application worker; multiple workers or replicas are not supported.
+One process: FastAPI, SQLite and a reminder scheduler. Run one worker only.
 
-## Technology stack
+More: [the assistant and its limits](docs/ai-security.md),
+[running and configuring](docs/runtime.md), [deploying](docs/deployment.md),
+[sign-in](docs/authentication.md), [data](docs/database.md),
+[reminders](docs/reminders.md), [notifications](docs/websocket.md),
+[web security](docs/web-security.md), [testing](docs/testing.md).
 
-- Python 3.11 (Python 3.10+ is supported by the current code)
-- FastAPI, Uvicorn, Pydantic Settings, SQLAlchemy, SQLite
-- APScheduler and authenticated WebSockets
-- Vanilla JavaScript, HTML, CSS, Chart.js, and Lucide icons in the frontend
-- Optional: llama-cpp-python for local LLM inference
-- Optional: SentenceTransformers, ChromaDB, document parsers, and OCR support
+## Limits worth knowing
 
-## Local development
+- Small local models make mistakes. AURA shows what was really done, says which
+  part of a request was not, withdraws claims no action supports, and keeps undo
+  close, but check what matters.
+- Text read from a scan can contain wrong words; AURA marks such documents.
+- It does not connect to outside calendars or email.
+- AURA answers only on this computer, and only its first visitor can create an
+  account, unless you change that. Before opening it wider, read
+  [docs/deployment.md](docs/deployment.md).
 
-Prerequisites: Python 3.11, a modern browser, and a writable local data
-directory. The core install is CPU-only and does not need CUDA, a GGUF model,
-embedding downloads, ChromaDB, OCR, or user documents.
+MIT License. See [LICENSE](LICENSE).
 
-```bash
-git clone https://github.com/Rakshak-D/AURA.git
-cd AURA
-python -m venv .venv
-# Linux/macOS
-source .venv/bin/activate
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements-dev.txt
-copy .env.example .env  # Windows; use cp on Linux/macOS
-python backend/run_backend.py
-```
-
-Open <http://127.0.0.1:8000>. Register a local account before using protected
-features. Use a unique `AUTH_SECRET_KEY` for anything beyond local development;
-production settings reject the development placeholder.
-
-Optional capabilities are deliberately separate:
-
-```bash
-python -m pip install -r requirements-ai.txt
-python -m pip install -r requirements-rag.txt
-python backend/download_models.py --status
-```
-
-Provision model artifacts explicitly with `backend/download_models.py`; API
-startup never downloads them. See [docs/runtime.md](docs/runtime.md) for
-canonical paths, CPU/GPU behavior, model verification, and capability states.
-
-## Docker deployment
-
-For a persistent single-host deployment, copy `.env.example` to an untracked
-`.env`, set a strong `AUTH_SECRET_KEY`, and run:
-
-```bash
-docker compose build
-docker compose up -d
-curl http://127.0.0.1:8000/health
-curl http://127.0.0.1:8000/ready
-```
-
-The default Compose binding is localhost-only. The `tls` profile adds the
-checked-in Caddy reverse proxy for an explicitly configured domain; it does not
-make public certificate or DNS claims. Models are stored separately and are
-never baked into the image or downloaded at container startup.
-
-Back up and restore through the running container's persistent data paths:
-
-```bash
-docker compose exec -T aura python scripts/backup.py backup /tmp/aura-backup.tar.gz
-docker cp "$(docker compose ps -q aura):/tmp/aura-backup.tar.gz" ./aura-backup.tar.gz
-```
-
-The archive contains SQLite, uploads, and Chroma data when present, but not
-models, `.env` files, or secrets. The complete restore procedure is in
-[docs/deployment.md](docs/deployment.md).
-
-## Project structure
-
-```text
-AURA/
-├── backend/                 FastAPI app, models, services, and model tooling
-├── frontend/                Vanilla HTML/CSS/JavaScript application
-├── docs/                    Runtime, security, database, testing, and deployment docs
-├── scripts/                 Backup and deployment smoke-test utilities
-├── tests/                   Python, contract, security, and browser tests
-├── Dockerfile               CPU-only runtime plus optional AI/RAG targets
-├── docker-compose.yml       Local single-host deployment and optional TLS profile
-├── Caddyfile                Reverse-proxy configuration for the TLS profile
-├── requirements*.txt        Core, development, browser, AI, and RAG dependency sets
-└── .github/workflows/       CI and deployment validation
-```
-
-## Testing and CI
-
-Install the development requirements and run the deterministic suite:
-
-```bash
-python -m pytest -m "not browser" -q
-python -m compileall -q backend tests scripts
-python -m ruff check backend tests scripts --select E4,E7,E9,F
-python -m pip check
-node tests/frontend_contracts.test.mjs
-```
-
-Browser tests use Playwright and are separate from the default model-free
-suite:
-
-```bash
-python -m pip install -r requirements-browser.txt
-python -m playwright install chromium
-# PowerShell: $env:AURA_RUN_BROWSER = "1"
-python -m pytest -m browser -q
-```
-
-GitHub Actions runs Python tests and coverage, repository-wide core Ruff
-checks, Python compilation, dependency checks, frontend syntax/security checks,
-Playwright regressions, and a CPU-only Docker deployment smoke test.
-
-## Operational limitations
-
-- AURA is designed for one host and one Uvicorn worker. SQLite, the scheduler,
-  and WebSocket connections are not coordinated across replicas.
-- Reminder delivery is at-least-once. A crash after notification dispatch and
-  before the `sent` update can produce a duplicate.
-- Local LLM and RAG support is optional and requires separately provisioned
-  artifacts and, for OCR, system dependencies.
-- Browser voice input depends on browser/platform Web Speech support and user
-  microphone permission.
-- The default deployment is suitable for localhost or deliberate LAN use. A
-  public deployment requires HTTPS, firewall controls, a strong secret, and
-  explicit allowed origins.
-
-More detail is available in [docs/runtime.md](docs/runtime.md),
-[docs/authentication.md](docs/authentication.md),
-[docs/websocket.md](docs/websocket.md),
-[docs/web-security.md](docs/web-security.md), and
-[docs/testing.md](docs/testing.md).
-
-## License
-
-AURA is released under the MIT License. See [LICENSE](LICENSE).

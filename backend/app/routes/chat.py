@@ -1,297 +1,191 @@
-import asyncio
+"""Conversations with the assistant, streamed as server-sent events."""
+
 import json
-import logging
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from ..database import get_db, utc_now
+
+from ..agent import engine
 from ..auth import get_current_user_id
-from ..models.sql_models import ChatHistory
-from ..models.pydantic_models import ChatMessage, ChatResponse
-from ..services.chat_service import process_chat
-from ..services.chat_service import chat_service
-from ..providers.contracts import SuccessfulChatFinishReason
-from ..providers.errors import ProviderError, ProviderErrorCode, normalize_provider_error
+from ..database import get_db
+from ..models.pydantic_models import ChatMessage, ConversationPatch, DecisionBody
+from ..models.sql_models import AgentAction, AgentRun, ChatHistory, Conversation
 from ..providers.service import ProviderService, get_provider_service
-from ..utils.security import sanitize_input, limiter
-from ..utils.responses import success_response
+from ..utils.security import limiter
 
-router = APIRouter()
-
-
-@router.post("/chat", response_model=ChatResponse)
-@limiter.limit("5/minute")
-async def chat_endpoint(request: Request, msg: ChatMessage, db: Session = Depends(get_db), current_user_id: int = Depends(get_current_user_id), provider_service: ProviderService = Depends(get_provider_service)):
-    """
-    Primary chat endpoint. Persists the raw user message and then delegates
-    to the ChatService, which handles tool routing and RAG.
-    """
-    # Note: Request object is needed for slowapi
-    try:
-        user_id = current_user_id
-        # Sanitize input
-        user_message = sanitize_input(msg.message)
-
-        sanitized_message = ChatMessage(message=user_message, context={})
-        result = await process_chat(user_id, sanitized_message, db, provider_service)
-
-        return result
-
-    except HTTPException:
-        # Let explicit HTTP errors bubble up
-        raise
-    except Exception:
-        logger = logging.getLogger(__name__)
-        logger.error("Chat endpoint failed")
-        raise HTTPException(status_code=500, detail="Internal server error")
+router = APIRouter(tags=["conversation"])
 
 
-_STREAM_MAX_MESSAGE_BYTES = 16_384
-_STREAM_MAX_OUTPUT_BYTES = 1_048_576
-_STREAM_DELTA_BYTES = 4_096
-_NO_MODEL_MESSAGE = "No AI model is available right now, so I can't answer general chat messages."
+class EventStream(StreamingResponse):
+    """Closes the run the moment the reader goes away, so nothing works unseen."""
+
+    def __init__(self, events) -> None:
+        self._events = events
+        super().__init__(
+            self._encode(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    async def _encode(self):
+        async for event in self._events:
+            kind = event.pop("type")
+            yield f"event: {kind}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.body_iterator.aclose()
+            await self._events.aclose()
 
 
-def _sse(event_name: str, payload: dict[str, object]) -> bytes:
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return f"event: {event_name}\ndata: {encoded}\n\n".encode("utf-8")
+def _owned(db: Session, user_id: int, conversation_id: int) -> Conversation:
+    row = db.query(Conversation).filter_by(id=conversation_id, user_id=user_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return row
 
 
-def _bounded_text_parts(value: str):
-    pending = ""
-    pending_bytes = 0
-    for character in value:
-        size = len(character.encode("utf-8"))
-        if pending and pending_bytes + size > _STREAM_DELTA_BYTES:
-            yield pending
-            pending = ""
-            pending_bytes = 0
-        pending += character
-        pending_bytes += size
-    if pending:
-        yield pending
+def _refuse_if_busy(conversation_id: int) -> None:
+    if engine.is_busy(conversation_id):
+        raise HTTPException(status_code=409, detail="Still answering the last message.")
 
 
 @router.post("/chat/stream")
-@limiter.limit("5/minute")
-async def stream_chat_endpoint(
+@limiter.limit("40/minute")
+async def send_message(
     request: Request,
-    msg: ChatMessage,
+    body: ChatMessage,
     db: Session = Depends(get_db),
-    current_user_id: int = Depends(get_current_user_id),
-    provider_service: ProviderService = Depends(get_provider_service),
+    user_id: int = Depends(get_current_user_id),
+    service: ProviderService = Depends(get_provider_service),
 ):
-    """Authenticated fetch-readable SSE stream for the explicitly selected Chat role."""
-    message = sanitize_input(msg.message)
-    if not message or len(message.encode("utf-8")) > _STREAM_MAX_MESSAGE_BYTES:
-        raise HTTPException(status_code=413, detail="Chat message is empty or too large.")
-
-    db.add(
-        ChatHistory(
-            user_id=current_user_id,
-            role="user",
-            content=message,
-            timestamp=utc_now(),
-        )
-    )
-    db.commit()
-
-    request_id = uuid4().hex
-    resolved = None
-    routed_result = None
-    preflight_error: ProviderError | None = None
-    try:
-        selection = provider_service.chat_role(db, current_user_id)
-        routed_result = await chat_service.process_pre_provider_actions(
-            current_user_id, message, db, selection is not None
-        )
-        if routed_result is not None:
-            db.rollback()
-        else:
-            resolved = provider_service.resolve_chat(db, current_user_id)
-    except ProviderError as error:
-        preflight_error = error
-    except LookupError:
-        preflight_error = ProviderError(ProviderErrorCode.CONNECTION_REMOVED)
-    except Exception:
-        preflight_error = ProviderError(ProviderErrorCode.UNAVAILABLE)
-    finally:
-        # Do not keep a database transaction open during provider generation.
-        db.rollback()
-
-    async def event_stream():
-        started: dict[str, object] = {"request_id": request_id}
-        if resolved is not None:
-            started.update(
-                {
-                    "model_id": resolved["model_id"],
-                    "provider_type": resolved["provider_type"],
-                    "connection_name": resolved["connection_name"],
-                    "locality": resolved["locality"],
-                }
-            )
-        yield _sse("started", started)
-
-        if routed_result is not None:
-            response_text = str(routed_result.get("response", ""))
-            for part in _bounded_text_parts(response_text):
-                yield _sse(
-                    "text_delta",
-                    {"request_id": request_id, "delta": part},
-                )
-            yield _sse(
-                "completed",
-                {
-                    "request_id": request_id,
-                    "action_taken": routed_result.get("action_taken"),
-                    "data": routed_result.get("data", {}),
-                    "suggestions": routed_result.get("suggestions", []),
-                },
-            )
-            return
-
-        if preflight_error is not None:
-            yield _sse(
-                "failed",
-                {
-                    "request_id": request_id,
-                    "code": preflight_error.code.value,
-                    "message": preflight_error.safe_message,
-                    "incomplete": False,
-                },
-            )
-            return
-        if resolved is None:
-            chat_service.save_message(
-                current_user_id, "assistant", _NO_MODEL_MESSAGE, db, intent="general_chat"
-            )
-            yield _sse(
-                "failed",
-                {
-                    "request_id": request_id,
-                    "code": "no_model_available",
-                    "message": _NO_MODEL_MESSAGE,
-                    "incomplete": False,
-                },
-            )
-            return
-
-        request_value = provider_service.chat_request(resolved["model_id"], message)
-        provider_stream = resolved["adapter"].stream_chat(
-            resolved["context"], request_value
-        )
-        output: list[str] = []
-        output_bytes = 0
-        terminal_seen = False
-        try:
-            async for chunk in provider_stream:
-                if terminal_seen or chunk.model_id != resolved["model_id"]:
-                    raise ProviderError(ProviderErrorCode.INVALID_RESPONSE)
-                if chunk.tool_call_deltas:
-                    # A1-G never executes or publishes provider-proposed tools.
-                    raise ProviderError(ProviderErrorCode.INVALID_RESPONSE)
-                if chunk.delta:
-                    size = len(chunk.delta.encode("utf-8"))
-                    if output_bytes + size > _STREAM_MAX_OUTPUT_BYTES:
-                        raise ProviderError(ProviderErrorCode.INVALID_RESPONSE)
-                    output_bytes += size
-                    output.append(chunk.delta)
-                    for part in _bounded_text_parts(chunk.delta):
-                        yield _sse(
-                            "text_delta",
-                            {"request_id": request_id, "delta": part},
-                        )
-                if chunk.finish_reason is not None:
-                    try:
-                        finish_reason = SuccessfulChatFinishReason(chunk.finish_reason)
-                    except (TypeError, ValueError):
-                        raise ProviderError(ProviderErrorCode.INVALID_RESPONSE) from None
-                    if finish_reason is not SuccessfulChatFinishReason.STOP:
-                        raise ProviderError(ProviderErrorCode.INVALID_RESPONSE)
-                    terminal_seen = True
-            if not terminal_seen or not output:
-                raise ProviderError(ProviderErrorCode.INVALID_RESPONSE)
-
-            completed_text = "".join(output)
-            db.add(
-                ChatHistory(
-                    user_id=current_user_id,
-                    role="assistant",
-                    content=completed_text,
-                    intent="general_chat",
-                    timestamp=utc_now(),
-                )
-            )
-            db.commit()
-            yield _sse(
-                "completed",
-                {
-                    "request_id": request_id,
-                    "model_id": resolved["model_id"],
-                    "provider_type": resolved["provider_type"],
-                    "connection_name": resolved["connection_name"],
-                    "locality": resolved["locality"],
-                },
-            )
-        except asyncio.CancelledError:
-            db.rollback()
-            raise
-        except ProviderError as error:
-            db.rollback()
-            yield _sse(
-                "failed",
-                {
-                    "request_id": request_id,
-                    "code": error.code.value,
-                    "message": error.safe_message,
-                    "incomplete": bool(output),
-                },
-            )
-        except Exception as error:
-            db.rollback()
-            safe_error = normalize_provider_error(error)
-            logging.getLogger(__name__).warning(
-                "Provider stream failed with normalized category %s (%s)",
-                safe_error.code.value,
-                type(error).__name__,
-            )
-            yield _sse(
-                "failed",
-                {
-                    "request_id": request_id,
-                    "code": safe_error.code.value,
-                    "message": safe_error.safe_message,
-                    "incomplete": bool(output),
-                },
-            )
-        finally:
-            close = getattr(provider_stream, "aclose", None)
-            if close is not None:
-                await close()
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no"},
-    )
-
-
-@router.delete("/chat/history")
-async def clear_chat_history(db: Session = Depends(get_db), current_user_id: int = Depends(get_current_user_id)):
-    """
-    Clear all stored chat history for the default user.
-    """
-    try:
-        user_id = current_user_id
-        deleted = db.query(ChatHistory).filter(ChatHistory.user_id == user_id).delete()
+    if body.conversation_id is None:
+        conversation = Conversation(user_id=user_id)
+        db.add(conversation)
         db.commit()
-        return success_response(data={"deleted": deleted}, message="Chat history cleared.")
-    except Exception as e:
-        db.rollback()
-        import logging
+        conversation_id = conversation.id
+    else:
+        conversation_id = _owned(db, user_id, body.conversation_id).id
+    _refuse_if_busy(conversation_id)
+    run = engine.Run(user_id, conversation_id, service)
+    # "Yes" typed under a question is an answer to it, not a new request.
+    decision = engine.spoken_decision(body.message)
+    waiting = (
+        db.query(AgentRun).filter_by(user_id=user_id, conversation_id=conversation_id, status="waiting").first()
+        if decision is not None
+        else None
+    )
+    if waiting is not None:
+        proposed = db.query(AgentAction.id).filter_by(run_id=waiting.id, status="proposed").all()
+        events = run.resume(waiting.id, {row.id: bool(decision) for row in proposed}, said=body.message)
+    else:
+        events = run.start(body.message, body.focus.model_dump() if body.focus else None)
+    return EventStream(events)
 
-        logger = logging.getLogger(__name__)
-        logger.error(f"Error clearing chat history: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to clear chat history")
+
+@router.post("/runs/{run_id}/decide")
+@limiter.limit("40/minute")
+async def decide(
+    request: Request,
+    run_id: str,
+    body: DecisionBody,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
+    service: ProviderService = Depends(get_provider_service),
+):
+    """Answer a run's approval request; whatever is not approved is declined."""
+    row = db.query(AgentRun).filter_by(id=run_id, user_id=user_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Request not found")
+    if row.status != "waiting":
+        raise HTTPException(status_code=409, detail="That request is no longer waiting for an answer.")
+    _refuse_if_busy(row.conversation_id)
+    run = engine.Run(user_id, row.conversation_id, service)
+    return EventStream(run.resume(run_id, dict.fromkeys(body.approve, True)))
+
+
+@router.get("/conversations")
+def list_conversations(db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)):
+    counts = dict(
+        db.query(ChatHistory.conversation_id, func.count(ChatHistory.id))
+        .filter(ChatHistory.user_id == user_id)
+        .group_by(ChatHistory.conversation_id)
+    )
+    rows = db.query(Conversation).filter_by(user_id=user_id).order_by(Conversation.updated_at.desc()).limit(200)
+    return [
+        {"id": row.id, "title": row.title, "updated_at": row.updated_at.isoformat(), "messages": counts.get(row.id, 0)}
+        for row in rows
+    ]
+
+
+@router.get("/conversations/{conversation_id}")
+def read_conversation(
+    conversation_id: int, db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)
+):
+    conversation = _owned(db, user_id, conversation_id)
+    rows = (
+        db.query(ChatHistory)
+        .filter_by(user_id=user_id, conversation_id=conversation_id)
+        .order_by(ChatHistory.id.desc())
+        .limit(200)
+        .all()
+    )
+    actions = {
+        action.id: engine.action_view(action)
+        for action in db.query(AgentAction)
+        .join(AgentRun, AgentRun.id == AgentAction.run_id)
+        .filter(AgentRun.conversation_id == conversation_id, AgentAction.user_id == user_id)
+    }
+    waiting = db.query(AgentRun.id).filter_by(user_id=user_id, conversation_id=conversation_id, status="waiting").first()
+    messages = []
+    for row in reversed(rows):
+        meta = row.meta_data or {}
+        parts = [
+            {"type": "action", "action": actions[part["id"]]} if part["type"] == "action" else part
+            for part in meta.get("parts", [])
+            if part["type"] != "action" or part["id"] in actions
+        ] or [{"type": "text", "text": row.content}]
+        messages.append(
+            {
+                "id": row.id, "role": row.role, "at": row.timestamp.isoformat(), "parts": parts,
+                "state": meta.get("state", "done"), "model": meta.get("model"),
+            }
+        )
+    return {
+        "id": conversation.id, "title": conversation.title, "messages": messages,
+        "waiting_run_id": waiting[0] if waiting else None, "busy": engine.is_busy(conversation_id),
+    }
+
+
+@router.patch("/conversations/{conversation_id}")
+def rename_conversation(
+    conversation_id: int,
+    body: ConversationPatch,
+    db: Session = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
+):
+    row = _owned(db, user_id, conversation_id)
+    row.title = body.title
+    db.commit()
+    return {"id": row.id, "title": row.title}
+
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(
+    conversation_id: int, db: Session = Depends(get_db), user_id: int = Depends(get_current_user_id)
+):
+    row = _owned(db, user_id, conversation_id)
+    _refuse_if_busy(conversation_id)
+    # Changes the assistant made stay in the ledger; only the words go.
+    runs = db.query(AgentRun.id).filter_by(user_id=user_id, conversation_id=conversation_id)
+    db.query(AgentAction).filter(AgentAction.run_id.in_(runs), AgentAction.status == "proposed").update(
+        {"status": "declined"}, synchronize_session=False
+    )
+    db.query(AgentAction).filter(AgentAction.run_id.in_(runs)).update({"run_id": None}, synchronize_session=False)
+    db.query(ChatHistory).filter_by(user_id=user_id, conversation_id=conversation_id).delete(synchronize_session=False)
+    db.delete(row)
+    db.commit()
+    return {"deleted": conversation_id}

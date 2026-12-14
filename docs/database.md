@@ -2,19 +2,19 @@
 
 ## Schema overview
 
-The SQLite database contains users, tasks, reminders, chat history, documents,
-and routine events. User-owned records carry a non-null foreign key to
+The SQLite database contains users, tasks, events, weekly routine, reminders,
+conversations, memories, documents with their passages, and the assistant's runs
+and actions. User-owned records carry a non-null foreign key to
 `users.id`. Tasks may have child tasks, reminders may reference tasks, and all
 personal collections are exposed through SQLAlchemy relationships with
 intentional delete cascades.
 
 Documents use their database integer identity as their stable identity. The
 filename is metadata and is only duplicate-checked within the resolved user;
-it is not a global identity. Document indexing is represented in SQL with
-`pending`, `indexed`, or `failed` and an optional non-sensitive failure marker.
-SQLite and Chroma are separate systems and are not part of one transaction.
+it is not a global identity. Passages, their full-text index (FTS5) and optional
+embeddings live in the same database, so they cannot drift from the document.
 
-The required database schema version is `4`. Readiness validates the actual
+The required database schema version is `7`. Readiness validates the actual
 SQLite schema and does not report the database as ready when this version or
 its required constraints are missing.
 
@@ -22,8 +22,8 @@ its required constraints are missing.
 
 Authentication is now the ownership boundary. Routes use the authenticated
 user dependency rather than a development-user resolver. Legacy data remains
-owned by its existing user and can be claimed through the documented bootstrap
-flow without changing table ownership.
+owned by its existing user; [authentication.md](authentication.md) says how it is
+claimed.
 
 ## Timestamp policy
 
@@ -42,9 +42,8 @@ timezone at the boundary.
 Request sessions come from `get_db()`, which rolls back on exceptions and
 always closes. Background work creates its own `SessionLocal` session.
 Multi-step non-request operations can use `session_scope()` for one explicit
-commit/rollback boundary. Chroma indexing is an external side effect: the SQL
-document is committed as `pending`, and a separate state update records
-`indexed` or `failed` after the Chroma operation.
+commit/rollback boundary. An action by the assistant commits together with its
+ledger entry and the information needed to undo it.
 
 ## Constraints and indexes
 
@@ -74,7 +73,25 @@ completion combinations are normalized deterministically, and legacy reminder
 `sent` values are converted into `status`. The schema version advances only
 after the rebuilt schema validates. Re-running the migration is idempotent;
 failure leaves the version unchanged and does not silently claim completion.
-Version 4 adds reminder attempt metadata and the processing-state constraint.
+Version 4 adds reminder attempt metadata and the processing-state constraint;
+5 and 6 add model connections and encrypted credentials.
+
+Version 7 adds events, conversations, memories, passages and the ledger. Earlier
+chat messages are gathered into one conversation per person.
+
+The live file is never migrated directly (`backend/app/upgrade.py`):
+
+1. The database is checked, and copied to `aura.before-vN.db`, which is kept.
+2. A second, temporary copy is upgraded.
+3. That copy is checked: SQLite's integrity and foreign key checks, every earlier
+   row still there, and titles, messages and document texts unchanged.
+4. Only then does it replace the contents of `aura.db`, in one transaction.
+
+If any step fails, AURA does not start, says why, and `aura.db` is as it was. A
+damaged database, or one from a newer version, is refused untouched. To go back
+after an upgrade, stop AURA and run
+`python scripts/backup.py restore data/aura.before-v7.db`; the data in use at that
+moment is kept too, as `aura.before-restore-<time>.db`.
 
 ## Test databases
 
@@ -84,7 +101,5 @@ the engine after each test. They never use the developer's `data/aura.db`.
 
 ## Export consistency
 
-`/api/export` reads the authenticated user's tasks, chat history,
-documents, reminders, and routine events through one SQLAlchemy session. The
-export contains document metadata and indexing state, not Chroma vectors or
-binary storage. It is a logical application-data export, not a database backup.
+`/api/export` reads everything the authenticated user owns through one session,
+without embeddings or secrets. It is a logical application-data export, not a database backup.

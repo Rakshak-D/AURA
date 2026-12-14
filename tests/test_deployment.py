@@ -30,12 +30,17 @@ def test_readiness_is_not_ready_when_database_schema_is_unavailable(monkeypatch)
     assert result["core"]["database"]["state"] == "schema_incomplete"
 
 
+def test_health_is_lightweight_and_ready_needs_no_model(api_client):
+    assert api_client.get("/health").json() == {"status": "ok"}
+    body = api_client.get("/ready").json()
+    assert set(body) == {"status", "core", "reminders"}
+
+
 def test_backup_restore_uses_sqlite_backup_and_preserves_uploads(tmp_path):
     settings = Settings(
         _env_file=None,
         BASE_DIR=tmp_path,
         DATA_DIR=tmp_path / "data",
-        MODELS_DIR=tmp_path / "models",
         DB_PATH=tmp_path / "data" / "aura.db",
         ENVIRONMENT="test",
     )
@@ -62,12 +67,11 @@ def test_backup_restore_uses_sqlite_backup_and_preserves_uploads(tmp_path):
     assert (settings.uploads_dir / "note.txt").read_text(encoding="utf-8") == "persisted"
 
 
-def test_backup_excludes_secrets_models_and_environment_files(tmp_path):
+def test_backup_excludes_secrets_and_environment_files(tmp_path):
     settings = Settings(
         _env_file=None,
         BASE_DIR=tmp_path,
         DATA_DIR=tmp_path / "data",
-        MODELS_DIR=tmp_path / "models",
         DB_PATH=tmp_path / "data" / "aura.db",
         ENVIRONMENT="test",
     )
@@ -75,15 +79,14 @@ def test_backup_excludes_secrets_models_and_environment_files(tmp_path):
     engine = create_engine(settings.resolved_database_url)
     Base.metadata.create_all(engine)
     engine.dispose()
-    (settings.models_dir / "private.gguf").write_bytes(b"not-for-backup")
+    (settings.data_dir / "signing.key").write_text("not-for-backup", encoding="utf-8")
     (settings.data_dir / ".env").write_text("AUTH_SECRET_KEY=secret", encoding="utf-8")
     archive = tmp_path / "backup.tar.gz"
     create_backup(settings, archive)
     with tarfile.open(archive, "r:gz") as source:
         names = source.getnames()
     assert all(".env" not in name for name in names)
-    assert all("private.gguf" not in name for name in names)
-    assert all("models" not in name for name in names)
+    assert all("signing.key" not in name for name in names)
 
 
 @pytest.mark.parametrize("kind", ["traversal", "symlink", "hardlink"])

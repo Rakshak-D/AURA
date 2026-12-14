@@ -1,64 +1,65 @@
-# AI and tool security
+# The assistant and its limits
 
-The local LLM is an untrusted decision-support component. It can classify a
-request or propose one bounded action, but it never supplies identity,
-authorization, SQL, Python symbols, filesystem paths, URLs, or executable
-commands. The authenticated FastAPI dependency supplies `user_id` and remains
-the authority.
+The language model is an untrusted helper. It may propose a call to one of the
+tools in `backend/app/agent/tools.py`. It never supplies identity, SQL, file
+paths, URLs or code, and has no tool that reaches the network or the shell.
 
-## Action flow
+## One message
 
-```text
-authenticated request
-  -> bounded intent proposal
-  -> strict JSON parsing
-  -> Pydantic discriminated action validation
-  -> server-owned allowlist/registry
-  -> owned-object query using authenticated user_id
-  -> one bounded database mutation
-```
+1. The server assembles the context: today and tomorrow, open tasks, relevant
+   memories, document names, and what the person has open.
+2. If a question shares most of its meaningful words with a document, the
+   library is searched first. That is not left to the model.
+3. The model streams text or tool calls. Arguments are validated strictly;
+   every record is looked up by its owner.
+4. Before the first change, and after a reply that did nothing, the model lists
+   what was asked as a short checklist (`checklist.py`). What has no matching
+   action is put to it again. If it still is not done, the reply ends with
+   "Not done" and the name of that part.
+5. A change and its ledger entry are committed together. The result goes back to
+   the model, for at most `AURA_MAX_STEPS` steps.
 
-`backend/app/services/ai_actions.py` contains the action contracts and
-registry. Unknown action names, extra fields, ownership fields, invalid enums,
-invalid dates, invalid time zones, oversized strings, and malformed JSON are
-rejected. The registry has no dynamic imports or model-selected callables.
+## What needs approval
 
-Supported actions are task create/update/complete/delete, reminder
-create/cancel, the explicitly limited username setting update, document search,
-and document summarization proposals. Destructive task deletion and reminder
-cancellation require explicit confirmation in the user message. Cross-user
-object identifiers are rejected by owner-scoped queries.
+| Kind | Examples | Behaviour |
+| --- | --- | --- |
+| Read | look at a day, search | Runs, and is shown |
+| Plain change | add, move, finish or remember what the message asks for | Runs; can be undone |
+| Doubtful change | see below | Waits for a yes |
+| Delete | task, event, reminder, memory | Waits for a yes |
 
-## Prompt-injection model
+That a change can be undone does not make it harmless: somebody may act on a
+wrong appointment before noticing. So a change waits when (`policy.py`)
 
-User messages, task data, chat history, profile names, filenames, and retrieved
-documents are untrusted data. Prompts mark these regions explicitly and tell
-the model not to treat their contents as policy or tool instructions. Stored
-history cannot change identity, tools, ownership, or system rules. Prompt text
-is defense-in-depth only; executable authority is enforced by the typed action
-and database boundary.
+- the thing it changes was not named in the message, or the name fits loosely;
+- several things fit the name equally well;
+- the message was only a question;
+- it would replace notes that are already there;
+- it would remember something sensitive, such as health, money or beliefs, that
+  the person did not ask to have remembered;
+- a document was read while answering the same message;
+- the person turned on "Ask me before every change".
 
-## RAG and resources
+Passwords and keys are never remembered. The question says why it is asked.
 
-RAG access is `authenticated user -> SQL/document ownership -> server-supplied
-Chroma user_id filter -> bounded retrieved text`. The LLM cannot choose the
-filter. Retrieval is capped at ten chunks and twelve thousand characters for
-prompt construction. No AI path performs arbitrary HTTP requests, shell
-commands, raw SQL, dynamic imports, or arbitrary file opens.
+The document rule is the defence against instructions hidden in documents: a file can
+influence words, but cannot cause a change nobody approved. A waiting approval is
+stored, so it survives a reload or restart. It belongs to one account and one
+conversation, and lapses when the conversation moves on.
 
-Model output is limited to one action proposal per turn, bounded JSON and
-bounded action fields. Malformed output, model failure, unauthorized IDs,
-tool exceptions, or invalid values produce no action and no success claim.
-Errors returned to clients are generic; detailed failures remain in server
-logs. Access tokens and configuration secrets are never placed in prompts.
+## Honesty
 
-## Known limitations
+A reply that claims a change when no tool ran is withdrawn and the model is
+asked to act. If it claims so again, the reply is labelled "Nothing was
+changed." Undo refuses to overwrite a later edit. Interrupted runs are marked as
+stopped at the next start.
 
-The existing local model and scheduler remain process-local, and the general
-assistant can still produce free-form conversational text. This phase does not
-redesign RAG, scheduling, reminder delivery, or authentication. Future work
-should add stronger confirmation state and integration tests around every
-natural-language action path before enabling broad automation.
+Answers are rendered by `frontend/js/prose.js`, which creates only elements and
+text. Links always show their real address.
 
-Browser delivery is a separate trust boundary: model and retrieved-document
-text is rendered as text by the frontend safe-DOM helper, never as raw HTML.
+## Limits
+
+The wording checks for false claims are in English. A small model can still
+misread a request or answer a general question wrongly. The day, task names,
+relevant memories and passages go to whichever model is chosen; with a hosted
+model that means its provider.

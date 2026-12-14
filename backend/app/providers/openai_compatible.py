@@ -186,7 +186,11 @@ def _request_tools(tools: tuple[ToolDefinition, ...]) -> list[dict[str, object]]
     return [
         {
             "type": "function",
-            "function": {"name": tool.name, "parameters": dict(tool.input_schema)},
+            "function": {
+                "name": tool.name,
+                **({"description": tool.description} if tool.description else {}),
+                "parameters": dict(tool.input_schema),
+            },
         }
         for tool in tools
     ]

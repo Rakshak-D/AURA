@@ -211,7 +211,11 @@ def _request_tools(tools: tuple[ToolDefinition, ...]) -> list[dict[str, object]]
     return [
         {
             "type": "function",
-            "function": {"name": tool.name, "parameters": dict(tool.input_schema)},
+            "function": {
+                "name": tool.name,
+                **({"description": tool.description} if tool.description else {}),
+                "parameters": dict(tool.input_schema),
+            },
         }
         for tool in tools
     ]
@@ -301,8 +305,10 @@ class OllamaAdapter:
     response does not provide a provider call ID. Proposed calls remain inert.
     """
 
-    def __init__(self, transport: ProviderTransport) -> None:
+    def __init__(self, transport: ProviderTransport, *, embed_on_cpu: bool = False) -> None:
         self._transport = transport
+        # On small GPUs an embedding request would otherwise evict the chat model.
+        self._embed_options = {"options": {"num_gpu": 0}} if embed_on_cpu else {}
 
     @staticmethod
     def _validate_context(context: ProviderConnectionContext) -> None:
@@ -390,6 +396,15 @@ class OllamaAdapter:
             return HealthResult(False, error_code=error.code)
         return HealthResult(True)
 
+    async def is_loaded(self, context: ProviderConnectionContext, model_id: str) -> bool:
+        """Whether the model is already in memory, so a cold start can be reported."""
+        payload = _object(await self._request_json("GET", context, "ps"))
+        models = payload.get("models")
+        if not isinstance(models, list):
+            raise ProviderError(ProviderErrorCode.INVALID_RESPONSE)
+        wanted = {model_id, f"{model_id}:latest"}
+        return any(isinstance(item, dict) and item.get("model") in wanted for item in models)
+
     async def get_capabilities(
         self, context: ProviderConnectionContext, model_id: str
     ) -> ModelCapabilities:
@@ -436,10 +451,16 @@ class OllamaAdapter:
             options["num_predict"] = request.options.max_tokens
         if request.options.temperature is not None:
             options["temperature"] = request.options.temperature
+        if request.options.context_window is not None:
+            options["num_ctx"] = request.options.context_window
         if options:
             payload["options"] = options
+        if request.options.think is not None:
+            payload["think"] = request.options.think
+        if request.options.keep_alive is not None:
+            payload["keep_alive"] = request.options.keep_alive
         if request.options.json_mode:
-            payload["format"] = "json"
+            payload["format"] = dict(request.options.json_schema) if request.options.json_schema else "json"
         if request.tools:
             payload["tools"] = _request_tools(tuple(request.tools))
         return payload
@@ -611,7 +632,8 @@ class OllamaAdapter:
             raise ProviderError(ProviderErrorCode.INVALID_RESPONSE)
         payload = _object(
             await self._request_json(
-                "POST", context, "embed", {"model": model_id, "input": text}, model_lookup=True
+                "POST", context, "embed",
+                {"model": model_id, "input": text, **self._embed_options}, model_lookup=True
             )
         )
         raw_embeddings = payload.get("embeddings")

@@ -76,19 +76,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
       - name: Check JavaScript syntax
         shell: bash
         run: |
-          while IFS= read -r file; do
-            node --check "$file"
-          done < <(find frontend -type f -name '*.js' -print)
+          for file in frontend/js/*.js; do node --check --input-type=module < "$file"; done
       - name: Run frontend API contract checks
-        run: node tests/frontend_contracts.test.mjs
+        run: node --test tests/frontend_contracts.test.mjs
       - name: Reject dangerous browser sinks
         shell: bash
         run: |
-          ! grep -RInE '(^|[^[:alnum:]_])(eval|Function)[[:space:]]*\(|document\.write|simulateStreaming' frontend/js
+          ! grep -RInE '(^|[^[:alnum:]_])(eval|Function)[[:space:]]*\(|document\.write|innerHTML' frontend/js
       - name: Ensure browser token URLs are not used
         shell: bash
         run: '! grep -RInE "ws/notifications\?token=|access_token=.*(ws|WebSocket)" frontend/js'
@@ -148,7 +146,7 @@ jobs:
           test "$(docker inspect -f '{{.Config.User}}' aura:runtime)" = "aura"
           docker inspect aura:runtime --format '{{json .Config.Cmd}}' | grep -F -- '--workers'
           docker inspect aura:runtime --format '{{json .Config.Cmd}}' | grep -F -- '"1"'
-          docker run --rm --entrypoint python aura:runtime -c "import importlib.util, os; assert os.getuid() != 0; assert importlib.util.find_spec('pytest') is None; assert importlib.util.find_spec('llama_cpp') is None; assert not os.path.exists('/opt/aura/tests')"
+          docker run --rm --entrypoint python aura:runtime -c "import importlib.util, os; assert os.getuid() != 0; assert importlib.util.find_spec('pytest') is None; assert not os.path.exists('/opt/aura/tests')"
       - name: Start the localhost deployment
         env:
           AUTH_SECRET_KEY: ci-only-secret-that-is-long-enough-for-tests-123456
@@ -168,7 +166,10 @@ jobs:
       - name: Run deployment smoke test
         env:
           AUTH_SECRET_KEY: ci-only-secret-that-is-long-enough-for-tests-123456
-        run: python scripts/deployment_smoke.py --token-file "$RUNNER_TEMP/aura-token"
+        run: |
+          if python scripts/deployment_smoke.py; then echo "an account was created without the setup code"; exit 1; fi
+          code="$(docker compose logs aura | grep -oE 'setup code: [0-9A-F-]+' | tail -1 | cut -d' ' -f3)"
+          python scripts/deployment_smoke.py --token-file "$RUNNER_TEMP/aura-token" --setup-code "$code"
       - name: Restart and verify persistence
         env:
           AUTH_SECRET_KEY: ci-only-secret-that-is-long-enough-for-tests-123456
