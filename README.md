@@ -1,7 +1,7 @@
 # AURA
 
 **Retired · v1.0.0-archive**. The final offline-first implementation is on
-`feat/quiet-signal`. The earlier shell is preserved on `archive/a2-shell`.
+`main`. The earlier shell is preserved on `archive/a2-shell`.
 Use the tag for recovery. This snapshot receives no security updates.
 Provider availability, model quality, OCR and notifications depend on your
 local environment. The release includes no model weights or user data.
